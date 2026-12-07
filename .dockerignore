@@ -1,0 +1,14 @@
+.git
+.gitignore
+.twig
+.env
+.env.*
+target/
+storage/
+client/node_modules
+client/dist
+Dockerfile
+.dockerignore
+README.md
+**/*.rs.bk
+.DS_Store

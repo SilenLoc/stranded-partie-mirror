@@ -1,0 +1,36 @@
+# Tools and tasks for partie. Run `mise install` once, then `mise run <task>`.
+
+# Local settings (ENTRY_CODE, PORT, STORAGE_DIR…) come from .env (git-ignored); see .env.example.
+[env]
+_.file = ".env"
+
+[tools]
+rust = "1.94"
+bun = "1.4.4"
+
+[tasks.client]
+description = "Bundle the web client into client/dist"
+dir = "client"
+run = ["bun install --frozen-lockfile", "bun run build"]
+
+[tasks.run]
+description = "Build the client and run the server (uses .env)"
+depends = ["client"]
+run = "cargo run"
+
+[tasks.dev]
+description = "Rebuild the client on change and restart the server on Rust changes"
+run = ["cd client && bun install --frozen-lockfile", "cd client && bun run watch & cargo watch -x run"]
+
+[tasks.verify]
+description = "Format check, lints, tests and client typecheck"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace",
+  "cd client && bun install --frozen-lockfile && bun run typecheck && bun run build",
+]
+
+[tasks.docker]
+description = "Build the Docker image and run it on :8080 (code: letmein)"
+run = ["docker build -t partie .", "docker run --rm -p 8080:80 -e ENTRY_CODE=letmein -v partie-storage:/storage partie"]

@@ -1,0 +1,15 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Client
+/client/node_modules
+/client/dist
+
+# Local data and secrets
+/storage
+.env
+.env.*
+!.env.example
+
+.DS_Store

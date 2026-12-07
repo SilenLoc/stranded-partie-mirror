@@ -1,0 +1,64 @@
+# The root is both the `partie` binary package and the workspace. `ino` (the
+# release tool) reads the version from the root `[package]`, so the thin binary
+# lives here and all logic lives in the `crates/` libraries.
+[package]
+name = "partie"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Generic real-time game relay: auth, rooms, event fan-out and a SQLite event history."
+publish = false
+
+[[bin]]
+name = "partie"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+partie-relay.workspace = true
+partie-storage.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+members = [".", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false }
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", default-features = false }
+rusqlite = "0.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false }
+tokio-tungstenite = "0.30.0"
+tower-http = { version = "0.7.1", default-features = false }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false }
+partie-protocol = { path = "crates/partie-protocol" }
+partie-relay = { path = "crates/partie-relay" }
+partie-storage = { path = "crates/partie-storage" }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,15 @@
+[package]
+name = "partie-protocol"
+description = "Wire protocol of the Partie relay: JSON control messages and binary event framing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

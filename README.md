@@ -1,0 +1,133 @@
+# partie
+
+A tiny shell for real-time browser games with friends.
+
+- **A generic relay server in Rust.** Games send opaque events and the server fans them out to the other players in the room. The server has no game logic. It handles rooms, clock sync, shared room state, an event history in SQLite (so late joiners catch up) and entry-code auth.
+- **A dashboard** where players pick a game, see the live rooms and join one.
+- **Arcana**, the first game: a top-down arena where mages duel with spells and level up.
+
+The web client is TypeScript with no runtime dependencies. It is bundled into one `index.html`, one JS file and one CSS file, and the server hosts them.
+
+```
+crates/partie-protocol  wire format: JSON control messages + binary event frames (pure, no I/O)
+crates/partie-storage   SQLite event history + room state on a batching writer thread
+crates/partie-relay     axum HTTP/WebSocket front: auth, rooms, fan-out, static files
+src/main.rs             thin binary: env config, tracing, graceful shutdown
+client/                 dashboard + game SDK + games (bundled with `bun build`)
+```
+
+## Running locally
+
+You need Rust 1.94+ and Bun 1.4+. `mise install` sets both up.
+
+```sh
+cp .env.example .env          # set ENTRY_CODE
+mise run run                  # builds client/dist, then `cargo run`
+# open http://localhost:8080
+```
+
+Without mise:
+
+```sh
+(cd client && bun install && bun run build)
+ENTRY_CODE=letmein PORT=8080 STORAGE_DIR=./storage cargo run
+```
+
+`mise run verify` runs the same checks as CI: fmt, clippy (pedantic, `-D warnings`), tests and the client typecheck/build.
+
+## Configuration
+
+| Variable        | Default       | Meaning                                                         |
+| --------------- | ------------- | --------------------------------------------------------------- |
+| `ENTRY_CODE`    | (required)    | The code players type to get in. Changing it logs everyone out. |
+| `PORT` / `BIND` | `80` / `0.0.0.0` | Listen address.                                              |
+| `STORAGE_DIR`   | `/storage`    | Holds `partie.sqlite` (event history and room state).           |
+| `STATIC_DIR`    | `client/dist` | The built web client (`/app/public` in the image).              |
+| `HISTORY_LIMIT` | `5000`        | Most persisted events replayed to a joining client.             |
+| `KEEP_EVENTS`   | `100000`      | Events kept per room before old ones are pruned (`0` = all).    |
+
+## Auth
+
+There are no accounts. `POST /api/login {"code": …}` checks the entry code and returns a session token, which is a hash of the code, so the browser never stores the code itself. Failed attempts are rate-limited. The token is needed for `/ws`. Players then choose a display name, which is only saved in their browser (`localStorage`). A random per-browser `uid` lets games recognise a returning player.
+
+## The relay protocol
+
+Clients use one WebSocket, `/ws?token=…`, with two kinds of frames.
+
+**Text frames** carry JSON control messages tagged by `t`:
+- `hello`: introduce yourself (name, uid).
+- `join` / `leave`: enter or leave a room (`since` limits catch-up).
+- `ping` → `pong`: clock sync.
+- `set`: write shared room state.
+- `rooms` and `lobby`: the room list and live lobby updates.
+
+The server sends:
+- `welcome`, `joined` (peers, host, state, seq) and `synced` (history replay done).
+- `peer_joined`, `peer_left` and `host` (the longest-connected member becomes host when the host leaves).
+- `set`, `rooms`, `room` and `error`.
+
+**Binary frames** carry game events. The client's first byte is the routing:
+
+```
+[flags u8] [target u16 if direct] [payload…]
+flags: route 0 = others, 1 = everyone, 2 = direct  |  0x04 = persist
+```
+
+The server prepends the sender and relays the payload unchanged:
+
+```
+live      [0] [from u16] [payload]
+persisted [1] [from u16] [seq u64] [at f64] [payload]
+history   [2] [count u32] { [from u16] [seq u64] [at f64] [len u32] [payload] }*
+```
+
+Persisted events get a per-room sequence number and are written to SQLite by a dedicated writer thread, one transaction per batch, so the relay never waits on disk. When a client joins, it gets the room snapshot and then the history up to the exact sequence number at which live delivery began. No event is missed or duplicated. Reconnecting clients rejoin with `since` and only fetch what they missed.
+
+Performance on a laptop, measured with the release build: 16 players at 30 Hz see about 0.4 ms median latency, and 64 players (107k messages/s fanned out) stay under 6 ms at p99 with no drops. Each connection has a bounded outbox; a client that cannot keep up is disconnected instead of slowing the room down.
+
+## Adding a game
+
+Games live in `client/src/games/<id>/` and are registered in `client/src/games/index.ts`. A game is a `GameModule`:
+
+```ts
+export const myGame: GameModule = {
+  id: "my-game", title: "My Game", tagline: "…", description: "…",
+  maxPlayers: 8, accent: "#4fd1c5", controls: [["WASD", "move"]],
+  mount({ net, root, name, uid, room, exit }) {
+    // Subscribe before returning; the shell joins the room right after.
+    const off = net.on("event", (e) => { /* e.from, e.data, e.replay */ });
+    net.send(bytes);                         // to the others
+    net.send(bytes, { persist: true });      // also into the room history
+    net.send(bytes, { to: peerId });         // direct
+    net.now();                               // server-synced clock
+    return () => off();
+  },
+};
+```
+
+Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio.
+
+## Arcana
+
+- **Controls:** WASD to move, mouse to aim. LMB Firebolt, RMB Frost Lance (level 2), Space Blink (level 3), Q Arcane Nova (level 4), E Meteor (level 6). Enter chats, M mutes, H shows the controls.
+- **Progression:** hits and kills give XP. Each level makes you stronger and lets you pick one of three perks.
+- **Netcode:**
+  - Each client owns its own wizard. Casts are broadcast once, and every client simulates the projectile path from the synced cast time.
+  - A client only tests projectiles against its own wizard and reports the hit. Attackers award themselves XP from those reports.
+  - Other wizards are interpolated 100 ms in the past.
+- **History:** deaths, level progress and chat are persisted. A player who comes back gets their level restored, and everyone sees the room's hall of fame and recent chat.
+- **Debugging:** add `?debug` to the URL to expose the game as `window.arcana`.
+
+## Deployment
+
+The root `Dockerfile` follows the Once container contract (port 80, `GET /up`, data in `/storage`) and carries the `ino` release labels:
+
+```
+remote="silenloc/partie"
+ino.deploy.server="https://ino.silenlocatelli.ch"
+ino.deploy.host="partie.silenlocatelli.ch"
+```
+
+Release and deploy with `ino`. For the very first deployment, run `ino once remote create`. Set `ENTRY_CODE` in the app's environment on the deployment server; the container refuses to start without it. Mount a volume at `/storage` to keep the history.
+
+`.twig/mise.toml` defines the CI task that Twig runs on every push.

@@ -1,0 +1,30 @@
+[package]
+name = "partie-relay"
+description = "HTTP + WebSocket front of Partie: entry-code auth, rooms, event fan-out, static client hosting."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "query", "tokio", "ws"] }
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+partie-protocol.workspace = true
+partie-storage.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "net", "rt"] }
+tower-http = { workspace = true, features = ["fs", "compression-gzip", "set-header"] }
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util = { workspace = true, features = ["sink", "std"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+# Twig's CI definition. Twig runs the `ci` task for every branch push: it exports
+# the commit into an empty directory, runs `mise install`, then `mise run ci`.
+
+[tools]
+rust = "1.94"
+bun = "1.4.4"
+
+[tasks.ci]
+# Tasks run from this `.twig/` directory unless told otherwise; cargo needs the repository root.
+dir = ".."
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace",
+  "cd client && bun install --frozen-lockfile && bun run typecheck && bun run build",
+]

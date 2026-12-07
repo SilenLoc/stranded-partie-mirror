@@ -1,0 +1,353 @@
+// The Partie shell: entry code → name → dashboard → game.
+// Routes: `#/` dashboard, `#/play/<game>/<room>` in a game (shareable links).
+
+import "./style.css";
+import { GAMES, findGame } from "./games";
+import type { GameModule } from "./games/types";
+import { Partie, type RoomSummary } from "./net";
+
+const app = document.getElementById("app")!;
+
+const store = {
+  get(k: string): string | null {
+    try {
+      return localStorage.getItem(`partie.${k}`);
+    } catch {
+      return null;
+    }
+  },
+  set(k: string, v: string | null): void {
+    try {
+      if (v === null) localStorage.removeItem(`partie.${k}`);
+      else localStorage.setItem(`partie.${k}`, v);
+    } catch {
+      // storage unavailable: values live for this page only
+    }
+  },
+};
+
+function randomId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+let uid = store.get("uid");
+if (!uid) {
+  uid = randomId();
+  store.set("uid", uid);
+}
+let token = store.get("token");
+let name = store.get("name");
+let net: Partie | null = null;
+let cleanup: (() => void) | null = null;
+
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...kids: (Node | string | null | false)[]): HTMLElementTagNameMap[K] {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v as EventListener);
+    else if (k === "class") el.className = String(v);
+    else if (v !== undefined && v !== false) el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const kid of kids) if (kid) el.append(kid);
+  return el;
+}
+
+function swap(...nodes: Node[]): void {
+  cleanup?.();
+  cleanup = null;
+  app.replaceChildren(...nodes);
+}
+
+function toast(text: string): void {
+  const t = h("div", { class: "toast" }, text);
+  document.body.append(t);
+  setTimeout(() => t.classList.add("show"), 10);
+  setTimeout(() => t.remove(), 3500);
+}
+
+function brand(): HTMLElement {
+  return h("div", { class: "brand" }, h("span", { class: "brand-mark" }, "◆"), "partie");
+}
+
+// ---- entry code -----------------------------------------------------------
+
+function loginView(): void {
+  const input = h("input", { type: "password", placeholder: "Entry code", autocomplete: "current-password", required: true });
+  const err = h("p", { class: "error" });
+  const button = h("button", { type: "submit" }, "Enter");
+  const form = h(
+    "form",
+    {
+      class: "card gate",
+      onsubmit: async (e: Event) => {
+        e.preventDefault();
+        button.disabled = true;
+        err.textContent = "";
+        try {
+          const res = await fetch("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: input.value }) });
+          if (!res.ok) {
+            err.textContent = res.status === 429 ? "Too many attempts. Wait a few minutes." : "That code is not right.";
+            return;
+          }
+          token = (await res.json()).token as string;
+          store.set("token", token);
+          route();
+        } catch {
+          err.textContent = "Could not reach the server.";
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+    brand(),
+    h("p", { class: "muted" }, "Enter the code you were given to join the party."),
+    input,
+    button,
+    err,
+  );
+  swap(h("main", { class: "center" }, form));
+  input.focus();
+}
+
+// ---- name ------------------------------------------------------------------
+
+function nameView(): void {
+  const input = h("input", { placeholder: "Your name", maxlength: 24, required: true, value: name ?? "" });
+  const form = h(
+    "form",
+    {
+      class: "card gate",
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        const v = input.value.trim();
+        if (!v) return;
+        name = v;
+        store.set("name", v);
+        net?.setName(v);
+        route();
+      },
+    },
+    brand(),
+    h("p", { class: "muted" }, "What should the others call you? Your name is only stored in this browser."),
+    input,
+    h("button", { type: "submit" }, "Continue"),
+  );
+  swap(h("main", { class: "center" }, form));
+  input.focus();
+  input.select();
+}
+
+// ---- connection ------------------------------------------------------------
+
+function ensureNet(): Partie {
+  if (net) return net;
+  net = new Partie(token!, name!, uid!);
+  net.on("status", (s) => {
+    document.body.dataset.status = s;
+    if (s === "unauthorized") {
+      net?.close();
+      net = null;
+      token = null;
+      store.set("token", null);
+      toast("The entry code changed. Please enter the new one.");
+      route();
+    }
+  });
+  net.on("error", (e) => toast(e.msg));
+  net.connect();
+  return net;
+}
+
+function whenOnline(n: Partie): Promise<void> {
+  if (n.status === "online") return Promise.resolve();
+  return new Promise((resolve) => {
+    const off = n.on("status", (s) => {
+      if (s === "online") {
+        off();
+        resolve();
+      }
+    });
+  });
+}
+
+// ---- dashboard -------------------------------------------------------------
+
+function ago(ms: number): string {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
+function dashboard(): void {
+  const n = ensureNet();
+  const rooms = new Map<string, RoomSummary>();
+  const lists = new Map<string, HTMLElement>();
+  const status = h("span", { class: "status" });
+  const updateStatus = () => {
+    status.textContent = n.status === "online" ? `online · ${Math.round(n.rtt)} ms` : n.status;
+    status.dataset.s = n.status;
+  };
+  updateStatus();
+
+  const renderRooms = (game: GameModule) => {
+    const list = lists.get(game.id);
+    if (!list) return;
+    const mine = [...rooms.values()]
+      .filter((r) => r.game === game.id)
+      .sort((a, b) => b.players - a.players || b.last_active - a.last_active)
+      .slice(0, 8);
+    list.replaceChildren(
+      ...(mine.length
+        ? mine.map((r) => {
+            const max = r.max ?? game.maxPlayers;
+            const full = r.players >= max;
+            return h(
+              "li",
+              { class: r.players ? "live" : "" },
+              h("span", { class: "room-name" }, r.room),
+              h("span", { class: "room-meta" }, r.players ? `${r.players}/${max} playing` : `quiet · ${ago(r.last_active)}`),
+              h("a", { class: full ? "btn small disabled" : "btn small", href: full ? undefined : `#/play/${game.id}/${encodeURIComponent(r.room)}` }, full ? "Full" : "Join"),
+            );
+          })
+        : [h("li", { class: "empty" }, "No rooms yet. Start one!")]),
+    );
+  };
+
+  const cards = GAMES.map((game) => {
+    const list = h("ul", { class: "rooms" });
+    lists.set(game.id, list);
+    const roomInput = h("input", { placeholder: "New room name", maxlength: 32, pattern: "[A-Za-z0-9 _\\-]+" });
+    const busiest = () => [...rooms.values()].filter((r) => r.game === game.id && r.players < (r.max ?? game.maxPlayers)).sort((a, b) => b.players - a.players)[0];
+    return h(
+      "article",
+      { class: "card game-card", style: `--accent:${game.accent}` },
+      h("div", { class: "game-art" }, h("span", {}, "✦"), h("span", {}, "❄"), h("span", {}, "☄")),
+      h("h2", {}, game.title),
+      h("p", { class: "tagline" }, game.tagline),
+      h("p", { class: "muted" }, game.description),
+      h("div", { class: "chips" }, ...game.controls.map(([k, v]) => h("span", { class: "chip" }, h("kbd", {}, k), ` ${v}`))),
+      h(
+        "div",
+        { class: "actions" },
+        h("button", { onclick: () => (location.hash = `#/play/${game.id}/${encodeURIComponent(busiest()?.room ?? "main")}`) }, "Quick play"),
+      ),
+      h("h3", {}, "Rooms"),
+      list,
+      h(
+        "form",
+        {
+          class: "new-room",
+          onsubmit: (e: Event) => {
+            e.preventDefault();
+            const v = roomInput.value.trim();
+            if (!/^[A-Za-z0-9 _-]{1,32}$/.test(v)) return toast("Room names use letters, digits, spaces, - and _.");
+            location.hash = `#/play/${game.id}/${encodeURIComponent(v)}`;
+          },
+        },
+        roomInput,
+        h("button", { type: "submit", class: "secondary" }, "Create"),
+      ),
+    );
+  });
+
+  const nameBtn = h("button", { class: "link", onclick: () => nameView() }, "change");
+  swap(
+    h(
+      "div",
+      { class: "dash" },
+      h("header", {}, brand(), h("div", { class: "who" }, h("span", {}, "Playing as "), h("b", {}, name!), " ", nameBtn), status),
+      h("main", { class: "games" }, h("h1", {}, "Choose a game"), h("div", { class: "grid" }, ...cards)),
+      h("footer", { class: "muted" }, "partie · a tiny real-time game shell"),
+    ),
+  );
+
+  const refresh = async () => {
+    await whenOnline(n);
+    n.lobby(true);
+    for (const r of await n.rooms()) rooms.set(`${r.game}/${r.room}`, r);
+    GAMES.forEach(renderRooms);
+  };
+  void refresh();
+  const offs = [
+    n.on("room", (r) => {
+      rooms.set(`${r.game}/${r.room}`, r);
+      const g = findGame(r.game);
+      if (g) renderRooms(g);
+    }),
+    n.on("status", (s) => {
+      updateStatus();
+      if (s === "online") void refresh();
+    }),
+  ];
+  const timer = setInterval(updateStatus, 1000);
+  GAMES.forEach(renderRooms);
+  cleanup = () => {
+    offs.forEach((o) => o());
+    clearInterval(timer);
+    n.lobby(false);
+  };
+}
+
+// ---- game ------------------------------------------------------------------
+
+function play(game: GameModule, room: string): void {
+  const n = ensureNet();
+  const root = h("div", { class: "game-root" });
+  swap(root);
+  const dispose = game.mount({
+    net: n,
+    root,
+    name: name!,
+    uid: uid!,
+    room,
+    exit: () => {
+      location.hash = "#/";
+    },
+  });
+  let left = false;
+  cleanup = () => {
+    left = true;
+    dispose();
+    n.leave();
+  };
+  void whenOnline(n).then(() => {
+    if (left) return;
+    n.join(game.id, room, game.maxPlayers).catch((err: Error) => {
+      if (left || err.message === "superseded") return;
+      toast(err.message);
+      location.hash = "#/";
+    });
+  });
+}
+
+// ---- router ------------------------------------------------------------------
+
+function route(): void {
+  if (!token) return loginView();
+  if (!name) return nameView();
+  const m = location.hash.match(/^#\/play\/([a-z0-9-]+)\/(.+)$/);
+  if (m) {
+    const game = findGame(m[1]);
+    const room = decodeURIComponent(m[2]);
+    if (game && /^[A-Za-z0-9 _-]{1,32}$/.test(room)) return play(game, room);
+    location.hash = "#/";
+    return;
+  }
+  dashboard();
+}
+
+window.addEventListener("hashchange", route);
+
+// Validate a stored token before showing anything that needs it.
+(async () => {
+  if (token) {
+    const res = await fetch("/api/session", { headers: { authorization: `Bearer ${token}` } }).catch(() => null);
+    if (res && res.status === 401) {
+      token = null;
+      store.set("token", null);
+    }
+  }
+  route();
+})();

@@ -1,0 +1,21 @@
+[package]
+name = "partie-storage"
+description = "SQLite-backed event history and room state for the Partie relay."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+partie-protocol.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+
+[lints]
+workspace = true
