@@ -97,13 +97,15 @@ export const myGame: GameModule = {
     // Subscribe before returning; the shell joins the room right after.
     const off = net.on("event", (e) => { /* e.from, e.data, e.replay */ });
     net.send(bytes);                         // to the others
-    net.send(bytes, { persist: true });      // also into the room history
+    net.send(bytes, { persist: true });      // also into the room history (see below)
     net.send(bytes, { to: peerId });         // direct
     net.now();                               // server-synced clock
     return () => off();
   },
 };
 ```
+
+Persist only events that still matter to someone who joins later: outcomes such as kills, scores, level-ups and chat. Do not persist positions, inputs, casts or hits. They are stale within milliseconds, and the next live update replaces them. Persisting them would fill the history and make every join replay noise.
 
 Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio.
 

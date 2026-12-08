@@ -40,7 +40,11 @@ export interface JoinInfo {
 }
 
 export interface SendOptions {
-  /** Keep the event in the room history (late joiners replay it). */
+  /**
+   * Keep the event in the room history (late joiners replay it). Use it only
+   * for lasting outcomes (kills, progress, chat), never for positions, inputs
+   * or other per-tick updates that the next live update replaces.
+   */
   persist?: boolean;
   /** Also deliver to yourself (useful with persist to learn the seq). */
   echo?: boolean;
