@@ -24,6 +24,8 @@ import {
 } from "./wire";
 
 const SEND_INTERVAL = 1000 / 30;
+/** Shortest gap between sends, so key mashing can't flood the relay. */
+const MIN_SEND_GAP = 1000 / 120;
 const INTERP_DELAY = 100;
 
 export interface Me {
@@ -130,6 +132,9 @@ export class Game {
   private hud: Hud;
   private seq = 0;
   private lastSend = 0;
+  /** Movement input last frame (-1..1 per axis), to send right away when it changes. */
+  private lastDir = 4;
+  private dirChanged = false;
   private lastFrame = 0;
   private raf = 0;
   private stopped = false;
@@ -571,7 +576,10 @@ export class Game {
     this.updateProjectiles(now);
     this.updateMeteors(now);
     this.updateRemotes(now);
-    if (now - this.lastSend >= SEND_INTERVAL) this.sendState(now);
+    if (this.dirChanged || now - this.lastSend >= SEND_INTERVAL) {
+      this.dirChanged = false;
+      this.sendState(now);
+    }
     this.shake *= Math.pow(0.002, dt);
     this.hurtFlash = Math.max(0, this.hurtFlash - dt * 2.5);
     this.view.draw(now, dt);
@@ -593,6 +601,13 @@ export class Game {
       if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) my += 1;
       if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) mx -= 1;
       if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) mx += 1;
+    }
+    // A new direction (start, stop, turn) goes out right away instead of
+    // waiting up to one send interval, so the others see it sooner.
+    const dir = (mx + 1) * 3 + (my + 1);
+    if (dir !== this.lastDir) {
+      this.lastDir = dir;
+      if (now - this.lastSend >= MIN_SEND_GAP) this.dirChanged = true;
     }
     if (mx || my) {
       const len = Math.hypot(mx, my);
