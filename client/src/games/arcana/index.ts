@@ -1,5 +1,6 @@
 import type { GameModule } from "../types";
 import { Game } from "./game";
+import { View } from "./view";
 
 export const arcana: GameModule = {
   id: "arcana",
@@ -16,7 +17,7 @@ export const arcana: GameModule = {
     ["Q / E", "nova / meteor"],
   ],
   mount(ctx) {
-    const game = new Game(ctx);
+    const game = new Game(ctx, { title: "Arcana", view: (g, root) => new View(g, root) });
     // `?debug` exposes the game object for automated tests and tinkering in the console.
     if (new URLSearchParams(location.search).has("debug")) (window as unknown as { arcana?: Game }).arcana = game;
     return () => game.destroy();

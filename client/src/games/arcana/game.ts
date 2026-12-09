@@ -17,7 +17,6 @@ import {
   xpToNext, type Perk, type Stats,
 } from "./data";
 import { Hud } from "./hud";
-import { View } from "./view";
 import {
   Flag, Msg, decode, encodeCast, encodeChat, encodeDeath, encodeHit, encodeProgress, encodeState,
   type CastMsg, type StateMsg,
@@ -103,11 +102,33 @@ export interface FeedItem {
   at: number;
 }
 
+/** What the game logic needs from a renderer. Arcana draws in 2D, Arcana 3D in WebGL. */
+export interface ArcanaView {
+  /** The element that receives mouse input. */
+  readonly canvas: HTMLCanvasElement;
+  /** Screen (CSS px) to arena coordinates. */
+  toWorld(sx: number, sy: number): { x: number; y: number };
+  burst(x: number, y: number, color: string, n: number, speed: number): void;
+  ring(x: number, y: number, color: string, r: number): void;
+  floater(x: number, y: number, text: string, color: string): void;
+  announce(text: string): void;
+  trail(p: Projectile): void;
+  draw(now: number, dt: number): void;
+  destroy(): void;
+}
+
+export interface GameOptions {
+  /** Shown in the top bar. */
+  title: string;
+  view(game: Game, root: HTMLElement): ArcanaView;
+}
+
 const keyOf = (owner: number, seq: number) => owner * 65536 + (seq & 0xffff);
 
 export class Game {
   readonly net: GameContext["net"];
   readonly ctx: GameContext;
+  readonly title: string;
   readonly audio = new Audio();
   readonly color: string;
   me: Me;
@@ -128,7 +149,7 @@ export class Game {
   mouse = { x: 0, y: 0, left: false, right: false };
   typing = false;
 
-  private view: View;
+  private view: ArcanaView;
   private hud: Hud;
   private seq = 0;
   private lastSend = 0;
@@ -142,8 +163,9 @@ export class Game {
   private levels = new Map<string, number>();
   private unsubs: (() => void)[] = [];
 
-  constructor(ctx: GameContext) {
+  constructor(ctx: GameContext, opts: GameOptions) {
     this.ctx = ctx;
+    this.title = opts.title;
     this.net = ctx.net;
     this.color = colorFor(ctx.uid);
     this.me = {
@@ -151,7 +173,7 @@ export class Game {
       alive: true, respawnAt: 0, shieldUntil: 0, slowUntil: 0, lastHurt: 0, cds: {}, killedBy: "",
     };
     this.st = stats(1, []);
-    this.view = new View(this, ctx.root);
+    this.view = opts.view(this, ctx.root);
     this.hud = new Hud(this, ctx.root);
     this.respawn();
     this.listen();

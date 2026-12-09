@@ -786,6 +786,10 @@ body[data-view="game"] .toast.show {
   touch-action: none;
 }
 
+.arcana-overlay {
+  pointer-events: none;
+}
+
 .arcana-hud {
   position: absolute;
   inset: 0;

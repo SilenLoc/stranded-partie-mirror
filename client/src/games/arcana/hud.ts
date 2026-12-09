@@ -149,7 +149,7 @@ export class Hud {
     this.lastSlow = now;
     const net = game.net;
     const me = game.me;
-    this.info.innerHTML = `<b>Arcana</b> · ${esc(game.ctx.room)} · ${net.peers.size} wizard${net.peers.size === 1 ? "" : "s"} · <span class="${net.rtt > 120 ? "bad" : ""}">${Math.round(net.rtt)} ms</span>`;
+    this.info.innerHTML = `<b>${esc(game.title)}</b> · ${esc(game.ctx.room)} · ${net.peers.size} wizard${net.peers.size === 1 ? "" : "s"} · <span class="${net.rtt > 120 ? "bad" : ""}">${Math.round(net.rtt)} ms</span>`;
     const rows = [
       { name: game.ctx.name, level: me.level, kills: me.kills, deaths: me.deaths, color: game.color, self: true },
       ...[...game.remotes.values()].map((r) => ({ name: r.name, level: r.level, kills: r.kills, deaths: r.deaths, color: r.color, self: false })),

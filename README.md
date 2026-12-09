@@ -5,6 +5,7 @@ A tiny shell for real-time browser games with friends.
 - **A generic relay server in Rust.** Games send opaque events and the server fans them out to the other players in the room. The server has no game logic. It handles rooms, clock sync, shared room state, an event history in SQLite (so late joiners catch up) and entry-code auth.
 - **A dashboard** where players pick a game, see the live rooms and join one.
 - **Arcana**, the first game: a top-down arena where mages duel with spells and level up.
+- **Arcana 3D**: the same game drawn in 3D with WebGL2, with rooms of its own.
 
 The web client is TypeScript with no runtime dependencies. It is bundled into one `index.html`, one JS file and one CSS file, and the server hosts them.
 
@@ -112,7 +113,7 @@ export const myGame: GameModule = {
 
 Persist only events that still matter to someone who joins later: outcomes such as kills, scores, level-ups and chat. Do not persist positions, inputs, casts or hits. They are stale within milliseconds, and the next live update replaces them. Persisting them would fill the history and make every join replay noise.
 
-Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio.
+Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio. Arcana 3D reuses all of Arcana's logic, networking, sound and HUD and only swaps the renderer (see below).
 
 ## Arcana
 
@@ -124,6 +125,18 @@ Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer an
   - Other wizards are interpolated 100 ms in the past.
 - **History:** deaths, level progress and chat are persisted. A player who comes back gets their level restored, and everyone sees the room's hall of fame and recent chat.
 - **Debugging:** add `?debug` to the URL to expose the game as `window.arcana`.
+
+## Arcana 3D
+
+Arcana 3D (`client/src/games/arcana3d/`) is Arcana with a different renderer. `Game` takes a view factory (`ArcanaView` in `arcana/game.ts`), so the rules, wire format, netcode, sounds and HTML HUD are shared. The canvas HUD (spell bar, bars, minimap, banner, death screen) lives in `arcana/overlay.ts` and is drawn by both renderers. The two games use different game ids (`arcana`, `arcana-3d`), so their rooms and histories are separate.
+
+The 3D view is plain WebGL2 with no libraries (`gl.ts` has the matrix, shader and mesh helpers):
+
+- The arena's 2D coordinates map to the ground plane: game `(x, y)` is world `(x, 0, y)`, with Y up. A tilted camera follows the player and frames about as much ground as the 2D view.
+- The mouse is cast onto the plane at spell height, so bolts pass under the cursor.
+- Pillars, walls and wizards are flat-shaded low-poly meshes. The floor tiles and the runes are drawn procedurally in a shader. Shadows from the static scenery are baked once into a floor texture.
+- Up to 24 point lights (spells, staffs, the altar crystal, braziers, explosions) light the floor and the meshes. Wizards standing behind scenery show through it as silhouettes.
+- Particles and spells are additive instanced sprites. Names, damage numbers and the HUD are drawn on a 2D canvas on top.
 
 ## Deployment
 
