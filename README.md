@@ -7,6 +7,7 @@ A tiny shell for real-time browser games with friends.
 - **Arcana**, the first game: a top-down arena where mages duel with spells and level up.
 - **Arcana 3D**: the same game drawn in 3D with WebGL2, with rooms of its own.
 - **Idea Board**: everyone pins short ideas to one big shared board in 3D, and anyone can copy them out.
+- **Pale Horde**: a co-op first-person shooter at dusk. Zombies walk out of the fog toward your camp, and every kill pays into one money pool the whole team spends.
 
 The web client is TypeScript with no runtime dependencies. It is bundled into one `index.html`, one JS file and one CSS file, and the server hosts them.
 
@@ -114,7 +115,7 @@ export const myGame: GameModule = {
 
 Persist only events that still matter to someone who joins later: outcomes such as kills, scores, level-ups and chat. Do not persist positions, inputs, casts or hits. They are stale within milliseconds, and the next live update replaces them. Persisting them would fill the history and make every join replay noise.
 
-Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio. Arcana 3D reuses all of Arcana's logic, networking, sound and HUD and only swaps the renderer (see below). Idea Board uses CSS 3D transforms on plain DOM elements.
+Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio. Arcana 3D reuses all of Arcana's logic, networking, sound and HUD and only swaps the renderer (see below). Idea Board uses CSS 3D transforms on plain DOM elements. Pale Horde has its own WebGL2 renderer and borrows only Arcana 3D's matrix and shader helpers.
 
 ## Arcana
 
@@ -146,6 +147,22 @@ The 3D view is plain WebGL2 with no libraries (`gl.ts` has the matrix, shader an
 - **Copy:** the board is real DOM text under CSS 3D transforms, not a canvas, so you can select text on any note and copy it. Each note has a **copy** button, and **Copy all** puts every idea on the clipboard as a plain-text list with authors.
 - **History:** ideas and removals are persisted events, so the board is rebuilt for anyone who joins later. Only an idea's author can remove it. The "is writing…" hints are live-only.
 - **Debugging:** add `?debug` to the URL to expose the board as `window.ideas`.
+
+## Pale Horde
+
+Pale Horde (`client/src/games/horde/`) is a co-op first-person shooter for up to 8 players. The horde climbs out of the earth 100 to 120 m away, beyond the ring of standing stones, and walks in through the fog toward the camp. Players can't leave the stones.
+
+- **Controls:** click to capture the mouse. Mouse to look, left button fires. WASD moves, Shift sprints, Space jumps. R (or right button) reloads, 1–9 or the wheel picks a weapon, Q swaps back. B or Tab opens the shop, Enter chats, M mutes, H shows the controls.
+- **The shared pool:** every kill pays into one pool for the whole camp: more for runners and brutes, a little extra for headshots, and a bonus for each wave held. Anyone can spend it at the Shredder, the machine in the middle of the camp. Bills fly out of it whenever someone buys. The shop sells:
+  - Nine weapons, each for the buyer only: pistol, SMG, shotgun, rifle, flamethrower, marksman rifle, grenade launcher, minigun and railgun.
+  - Team upgrades for everyone: damage, max health, reload speed, and more money per kill.
+  - Supplies: Second wind revives everyone who is down, and Mortar strike shells the horde.
+
+  The shop also shows how much each player has shredded this stand.
+- **Waves:** each wave sends more zombies, scaled to the number of players. Shamblers come first, then runners from wave 2 and brutes from wave 4. Downed players get back up when the wave is held. When everyone is down, the stand is over. It goes into the room's record board, and a new stand starts from nothing.
+- **Netcode:** the relay still has no game logic. The room's host (the longest-connected player) runs the horde in `sim.ts`: spawning, movement, swings, kills and the pool. It broadcasts a world snapshot 12 times a second, and the others draw the zombies 150 ms in the past, interpolated. Each client hit-tests its own shots against the zombies it sees and sends HITs, which the host applies. Purchases go to the host as BUY and come back to everyone as BOUGHT. When the host leaves, the next host adopts the world from its last snapshot, so the wave carries on. Chat and the end of each stand are persisted.
+- **Look:** a painted dusk sky with three paper-cut mountain layers, mauve fog, toon-banded light and flat-shaded low-poly bodies. An outline pass draws ink lines where the depth jumps, and a post pass adds grain. Zombies burst into ink that stains the ground. Their glowing eyes grow with distance, so they read through the fog before the bodies do. Sounds are synthesised.
+- **Debugging:** add `?debug` to the URL to expose the game as `window.horde`.
 
 ## Deployment
 

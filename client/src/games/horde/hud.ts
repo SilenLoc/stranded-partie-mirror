@@ -1,0 +1,354 @@
+// HTML overlay for Pale Horde: the shared pool, wave status, team, weapon,
+// the shredder shop, feed, chat, banners and the controls.
+
+import { Item, SUPPLIES, UPGRADES, WEAPONS, money } from "./data";
+import { esc, type Game } from "./game";
+import { PFlag, Phase } from "./wire";
+
+export class Hud {
+  private el: HTMLElement;
+  private info: HTMLElement;
+  private wave: HTMLElement;
+  private pool: HTMLElement;
+  private poolNum: HTMLElement;
+  private team: HTMLElement;
+  private records: HTMLElement;
+  private feedEl: HTMLElement;
+  private banner: HTMLElement;
+  private hpBar: HTMLElement;
+  private hpText: HTMLElement;
+  private wname: HTMLElement;
+  private ammo: HTMLElement;
+  private slots: HTMLElement;
+  private chatLog: HTMLElement;
+  private chatInput: HTMLInputElement;
+  private shop: HTMLElement;
+  private shopBody: HTMLElement;
+  private shopPool: HTMLElement;
+  private pause: HTMLElement;
+  private help: HTMLElement;
+  private lastSlow = 0;
+  private shopKey = "";
+  private slotKey = "";
+  private lastPool = -1;
+  private bannerTimer = 0;
+
+  constructor(
+    private game: Game,
+    root: HTMLElement,
+  ) {
+    this.el = document.createElement("div");
+    this.el.className = "hz-hud";
+    this.el.innerHTML = `
+      <div class="hz-top">
+        <button class="hz-btn hz-leave" title="Back to the lobby">← Lobby</button>
+        <div class="hz-info"></div>
+        <button class="hz-btn hz-help-btn" title="Controls (H)">?</button>
+      </div>
+      <div class="hz-status">
+        <div class="hz-wave"></div>
+        <div class="hz-pool"><small>shared pool</small><b>$0</b></div>
+      </div>
+      <div class="hz-right">
+        <div class="hz-panel hz-team"></div>
+        <div class="hz-panel hz-records"></div>
+      </div>
+      <div class="hz-feed"></div>
+      <div class="hz-banner"><h2></h2><p></p></div>
+      <div class="hz-vitals">
+        <div class="hz-hp"><i></i></div>
+        <span class="hz-hp-text"></span>
+      </div>
+      <div class="hz-weapon">
+        <div class="hz-wname"></div>
+        <div class="hz-ammo"></div>
+        <div class="hz-slots"></div>
+      </div>
+      <div class="hz-chat">
+        <div class="hz-chat-log"></div>
+        <input class="hz-chat-input" maxlength="200" placeholder="Say something… (Enter to send, Esc to cancel)" />
+      </div>
+      <div class="hz-shop">
+        <div class="hz-shop-card">
+          <header>
+            <div>
+              <h2>The Shredder</h2>
+              <p>Every kill feeds one pool that the whole camp shares. Whatever anyone buys is shredded out of everyone's money, so talk it over.</p>
+            </div>
+            <div class="hz-shop-pool"></div>
+            <button class="hz-btn hz-shop-close" title="Close (B or Esc)">Close · B</button>
+          </header>
+          <div class="hz-shop-body"></div>
+        </div>
+      </div>
+      <div class="hz-pause">
+        <div class="hz-pause-card">
+          <h2>Pale Horde</h2>
+          <p>Click to take aim. The horde walks out of the fog beyond the standing stones. Hold the camp together.</p>
+          <label>Mouse sensitivity <input type="range" class="hz-sens" min="0.0006" max="0.006" step="0.0002" /></label>
+          <small>B shop · Enter chat · H controls · Esc frees the mouse</small>
+        </div>
+      </div>
+      <div class="hz-help hz-panel">
+        <h3>Controls</h3>
+        <dl>
+          <dt>Mouse</dt><dd>Look · left button fires</dd>
+          <dt>WASD</dt><dd>Move · Shift sprints · Space jumps</dd>
+          <dt>R / right button</dt><dd>Reload</dd>
+          <dt>1–9 / wheel</dt><dd>Pick a weapon you own · Q swaps back</dd>
+          <dt>B / Tab</dt><dd>Open the shredder shop</dd>
+          <dt>Enter</dt><dd>Chat</dd>
+          <dt>M</dt><dd>Mute</dd>
+        </dl>
+        <p>Kills pay into one shared pool. Anyone can spend it on weapons for themselves, on upgrades for the whole team, or on supplies. Between waves there is time to shop. If everyone is down, the stand is over and the next one starts from nothing.</p>
+      </div>`;
+    root.appendChild(this.el);
+    const q = <T extends HTMLElement>(s: string) => this.el.querySelector(s) as T;
+    this.info = q(".hz-info");
+    this.wave = q(".hz-wave");
+    this.pool = q(".hz-pool");
+    this.poolNum = q(".hz-pool b");
+    this.team = q(".hz-team");
+    this.records = q(".hz-records");
+    this.feedEl = q(".hz-feed");
+    this.banner = q(".hz-banner");
+    this.hpBar = q(".hz-hp i");
+    this.hpText = q(".hz-hp-text");
+    this.wname = q(".hz-wname");
+    this.ammo = q(".hz-ammo");
+    this.slots = q(".hz-slots");
+    this.chatLog = q(".hz-chat-log");
+    this.chatInput = q<HTMLInputElement>(".hz-chat-input");
+    this.shop = q(".hz-shop");
+    this.shopBody = q(".hz-shop-body");
+    this.shopPool = q(".hz-shop-pool");
+    this.pause = q(".hz-pause");
+    this.help = q(".hz-help");
+
+    q(".hz-leave").addEventListener("click", () => game.ctx.exit());
+    q(".hz-help-btn").addEventListener("click", () => this.toggleHelp());
+    q(".hz-shop-close").addEventListener("click", () => game.toggleShop(false));
+    this.pause.addEventListener("mousedown", (e) => {
+      if ((e.target as HTMLElement).closest("input")) return;
+      game.audio.unlock();
+      game.requestLock();
+    });
+    const sens = q<HTMLInputElement>(".hz-sens");
+    sens.value = String(game.sens);
+    sens.addEventListener("input", () => game.setSens(Number(sens.value)));
+    this.shopBody.addEventListener("click", (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLElement>("[data-buy],[data-equip]");
+      if (!b) return;
+      game.audio.unlock();
+      if (b.dataset.buy) game.buy(Number(b.dataset.buy));
+      else game.equip(Number(b.dataset.equip), game.net.now());
+    });
+    this.shop.addEventListener("mousedown", (e) => {
+      if (e.target === this.shop) game.toggleShop(false);
+    });
+    let seenHelp = false;
+    try {
+      seenHelp = localStorage.getItem("horde.help") === "1";
+      localStorage.setItem("horde.help", "1");
+    } catch {
+      // ignore
+    }
+    this.help.classList.toggle("open", !seenHelp);
+    this.chatInput.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        game.sendChat(this.chatInput.value);
+        this.closeChat();
+      } else if (e.key === "Escape") this.closeChat();
+    });
+    this.chatInput.addEventListener("blur", () => this.closeChat());
+  }
+
+  destroy(): void {
+    clearTimeout(this.bannerTimer);
+    this.el.remove();
+  }
+
+  toggleHelp(): void {
+    this.help.classList.toggle("open");
+  }
+
+  openChat(): void {
+    this.game.typing = true;
+    this.game.keys.clear();
+    if (document.pointerLockElement) document.exitPointerLock();
+    this.el.classList.add("chatting");
+    this.chatInput.value = "";
+    this.chatInput.focus();
+  }
+
+  private closeChat(): void {
+    if (!this.game.typing) return;
+    this.game.typing = false;
+    this.el.classList.remove("chatting");
+    this.chatInput.blur();
+    if (!this.game.shopOpen) this.game.requestLock();
+  }
+
+  showShop(open: boolean): void {
+    this.shop.classList.toggle("open", open);
+    this.shopKey = "";
+    if (open) this.help.classList.remove("open");
+  }
+
+  announce(title: string, sub: string): void {
+    this.banner.querySelector("h2")!.textContent = title;
+    this.banner.querySelector("p")!.textContent = sub;
+    this.banner.classList.remove("show");
+    void this.banner.offsetWidth;
+    this.banner.classList.add("show");
+    clearTimeout(this.bannerTimer);
+    this.bannerTimer = window.setTimeout(() => this.banner.classList.remove("show"), 3600);
+  }
+
+  feed(html: string): void {
+    const item = document.createElement("div");
+    item.className = "hz-feed-item";
+    item.innerHTML = html;
+    this.feedEl.prepend(item);
+    while (this.feedEl.children.length > 7) this.feedEl.lastElementChild!.remove();
+    setTimeout(() => item.classList.add("fade"), 7000);
+    setTimeout(() => item.remove(), 8000);
+  }
+
+  chat(name: string, text: string, color: string, old: boolean, at?: number): void {
+    const line = document.createElement("div");
+    line.className = old ? "hz-chat-line old" : "hz-chat-line";
+    const time = at ? new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    line.innerHTML = `<span class="t">${time}</span> <b style="color:${color}">${esc(name)}</b> ${esc(text)}`;
+    this.chatLog.appendChild(line);
+    while (this.chatLog.children.length > 60) this.chatLog.firstElementChild!.remove();
+    this.chatLog.scrollTop = this.chatLog.scrollHeight;
+  }
+
+  update(now: number): void {
+    const game = this.game;
+    const w = game.world;
+    const me = game.me;
+
+    // Every frame: the pool counter, health and ammo.
+    const shown = Math.round(game.shownPool);
+    if (shown !== this.lastPool) {
+      if (this.lastPool >= 0) {
+        this.pool.classList.remove("up", "down");
+        void this.pool.offsetWidth;
+        this.pool.classList.add(shown > this.lastPool ? "up" : "down");
+      }
+      this.lastPool = shown;
+      this.poolNum.textContent = money(shown);
+    }
+    const max = game.maxHp;
+    this.hpBar.style.width = `${Math.max(0, (me.hp / max) * 100)}%`;
+    this.hpBar.classList.toggle("low", me.hp < max * 0.35);
+    this.hpText.textContent = me.alive ? `${Math.ceil(me.hp)} / ${max}` : "down";
+    const g = game.gun;
+    const wpn = game.weapon;
+    const reloading = g.reloadEnd > now;
+    this.ammo.innerHTML = reloading ? `<span class="hz-reloading">reloading…</span>` : `<b>${g.ammo[g.id]}</b><small> / ${wpn.mag}</small>`;
+    this.pause.classList.toggle("open", !game.locked && !game.shopOpen && !game.typing);
+
+    const slotKey = `${[...g.owned].join(",")}:${g.id}`;
+    if (slotKey !== this.slotKey) {
+      this.slotKey = slotKey;
+      this.wname.innerHTML = `<b>${esc(wpn.name)}</b> <small>${esc(wpn.kind)}</small>`;
+      this.slots.innerHTML = WEAPONS.map((x) => {
+        const cls = x.id === g.id ? "on" : g.owned.has(x.id) ? "own" : "";
+        return `<span class="${cls}" title="${esc(x.name)}">${x.id + 1}</span>`;
+      }).join("");
+    }
+
+    if (now - this.lastSlow < 200) return;
+    this.lastSlow = now;
+    const net = game.net;
+    const count = net.peers.size;
+    this.info.innerHTML = `<b>Pale Horde</b> · ${esc(game.ctx.room)} · ${count} survivor${count === 1 ? "" : "s"} · <span class="${net.rtt > 120 ? "bad" : ""}">${Math.round(net.rtt)} ms</span>${game.isHost ? ` · <span title="Your browser runs the horde for this room">host</span>` : ""}`;
+    const secs = Math.max(0, Math.ceil((w.phaseEnd - now) / 1000));
+    if (!game.synced) this.wave.innerHTML = `<b>Joining…</b>`;
+    else if (w.phase === Phase.Wave) this.wave.innerHTML = `<b>Wave ${w.wave}</b><span>${w.left} remain</span>`;
+    else if (w.phase === Phase.Break) this.wave.innerHTML = `<b>${w.wave ? `Wave ${w.wave + 1}` : "First wave"} in ${secs}s</b><span>Shop with B</span>`;
+    else this.wave.innerHTML = `<b>The camp has fallen</b><span>A new stand in ${secs}s</span>`;
+
+    const rows = [
+      { name: game.ctx.name, uid: game.ctx.uid, color: game.color, hp: me.hp, max, alive: me.alive, kills: me.kills, self: true },
+      ...[...game.survivors.values()].filter((s) => net.peers.has(s.id)).map((s) => ({
+        name: s.name, uid: s.uid, color: s.color, hp: s.hp, max: s.maxHp, alive: (s.flags & PFlag.Alive) !== 0, kills: s.kills, self: false,
+      })),
+    ].sort((a, b) => b.kills - a.kills);
+    this.team.innerHTML =
+      `<h4>The camp</h4><table>` +
+      rows.map((r) => {
+        const spent = game.spent.get(r.uid)?.amount ?? 0;
+        const hp = r.alive ? `<em><i style="width:${Math.max(0, Math.min(100, (r.hp / Math.max(1, r.max)) * 100))}%"></i></em>` : `<em class="down">down</em>`;
+        return `<tr class="${r.self ? "self" : ""}"><td><i style="background:${r.color}"></i>${esc(r.name)}</td><td>${hp}</td><td title="kills">${r.kills}</td><td title="shredded from the pool" class="hz-cash">${spent ? money(spent) : "–"}</td></tr>`;
+      }).join("") +
+      `</table>`;
+    const best = [...game.records].sort((a, b) => b.wave - a.wave || b.kills - a.kills).slice(0, 4);
+    this.records.innerHTML = best.length
+      ? `<h4>Longest stands</h4><table>${best.map((r) => `<tr><td>Wave ${r.wave}</td><td title="${esc(r.names)}">${esc(r.names)}</td></tr>`).join("")}</table>`
+      : `<h4>Longest stands</h4><p class="muted">No stand has fallen here yet.</p>`;
+
+    if (game.shopOpen) this.renderShop();
+  }
+
+  private renderShop(): void {
+    const game = this.game;
+    const w = game.world;
+    const g = game.gun;
+    const key = [w.pool, w.wave, w.upgrades.join(","), [...g.owned].join(","), g.id, [...game.spent.values()].map((s) => s.amount).join(",")].join("|");
+    if (key === this.shopKey) return;
+    this.shopKey = key;
+    this.shopPool.innerHTML = `<small>shared pool</small><b>${money(w.pool)}</b>`;
+    const pool = w.pool;
+    const weapons = WEAPONS.map((x) => {
+      const owned = g.owned.has(x.id);
+      const rpm = Math.round(60000 / x.interval);
+      const dmg = x.pellets > 1 ? `${x.damage}×${x.pellets}` : `${x.damage}`;
+      let action: string;
+      if (x.id === g.id) action = `<span class="hz-tag">in hand</span>`;
+      else if (owned) action = `<button class="hz-btn ghost" data-equip="${x.id}">Equip · ${x.id + 1}</button>`;
+      else action = `<button class="hz-btn" data-buy="${x.id}" ${x.price > pool ? "disabled" : ""}>${money(x.price)}</button>`;
+      return `<div class="hz-item ${owned ? "owned" : ""}">
+        <div class="hz-item-head"><b>${esc(x.name)}</b><small>${esc(x.kind)}</small></div>
+        <p>${esc(x.blurb)}</p>
+        <div class="hz-stats"><span>dmg ${dmg}</span><span>${rpm} rpm</span><span>mag ${x.mag}</span></div>
+        ${action}
+      </div>`;
+    }).join("");
+    const upgrades = UPGRADES.map((u) => {
+      const lv = w.upgrades[u.slot] ?? 0;
+      const maxed = lv >= u.max;
+      const price = maxed ? 0 : u.price(lv);
+      const pips = Array.from({ length: u.max }, (_, i) => `<i class="${i < lv ? "on" : ""}"></i>`).join("");
+      return `<div class="hz-item">
+        <div class="hz-item-head"><b>${esc(u.name)}</b><span class="hz-pips">${pips}</span></div>
+        <p>${esc(u.blurb)}</p>
+        ${maxed ? `<span class="hz-tag">maxed</span>` : `<button class="hz-btn" data-buy="${u.id}" ${price > pool ? "disabled" : ""}>${money(price)}</button>`}
+      </div>`;
+    }).join("");
+    const supplies = SUPPLIES.map((s) => {
+      const price = s.price(Math.max(1, w.wave));
+      const useless = s.id === Item.Mortar && w.phase !== Phase.Wave;
+      return `<div class="hz-item">
+        <div class="hz-item-head"><b>${esc(s.name)}</b></div>
+        <p>${esc(s.blurb)}</p>
+        <button class="hz-btn" data-buy="${s.id}" ${price > pool || useless ? "disabled" : ""}>${money(price)}</button>
+      </div>`;
+    }).join("");
+    const spent = [...game.spent.values()].sort((a, b) => b.amount - a.amount);
+    const ledger = spent.length
+      ? spent.map((s) => `<li><span>${esc(s.name)}</span><b class="hz-cash">${money(s.amount)}</b></li>`).join("")
+      : `<li class="muted">Nobody has spent anything this stand.</li>`;
+    this.shopBody.innerHTML = `
+      <section><h3>Weapons <small>for you</small></h3><div class="hz-grid">${weapons}</div></section>
+      <section><h3>Team upgrades <small>for everyone</small></h3><div class="hz-grid">${upgrades}</div></section>
+      <div class="hz-shop-foot">
+        <section><h3>Supplies</h3><div class="hz-grid two">${supplies}</div></section>
+        <section class="hz-ledger"><h3>Shredded this stand</h3><ul>${ledger}</ul></section>
+      </div>`;
+  }
+}

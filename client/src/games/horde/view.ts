@@ -1,0 +1,1615 @@
+// Pale Horde's renderer: plain WebGL2, no libraries.
+//
+// The look: a field at dusk. A painted sky with paper-cut mountain layers,
+// thick mauve fog the horde walks out of, toon-banded light, ink outlines
+// from the depth buffer, and film grain on top. Glowing eyes read through
+// the fog long before the bodies do.
+//
+// Passes: sky → ground → static scenery (one merged mesh) → instanced boxes
+// (zombies, survivors, the gun in your hands) → ground decals → particles and
+// beams → post (outlines, grade, grain) → a 2D canvas for names and the HUD marks.
+
+import {
+  apply, clone, identity, invert, mul, perspective, program, rgb, rotateX, rotateY, rotateZ, scale, translate,
+  type Mat4, type Program, type Vec3,
+} from "../arcana3d/gl";
+import { BOUND_R, EYE, Kind, LANTERNS, MAP, WEAPONS, ZOMBIES, mulberry32, type Weapon } from "./data";
+import type { Game, Survivor, ZView } from "./game";
+import { PFlag } from "./wire";
+
+const FOV = 1.2;
+const NEAR = 0.05;
+const FAR = 700;
+const MAX_INST = 3000;
+const INST_FLOATS = 20;
+const MAX_PART = 4000;
+const MAX_BEAMS = 256;
+const MAX_DECALS = 400;
+const MAX_LIGHTS = 12;
+
+// ---- shaders ---------------------------------------------------------------------
+
+const COMMON = /* glsl */ `
+precision highp float;
+uniform vec3 uCam;
+uniform vec3 uSun;
+uniform vec3 uLightDir;
+uniform float uFog;
+uniform float uTime;
+uniform vec4 uL[${MAX_LIGHTS}];
+uniform vec3 uLC[${MAX_LIGHTS}];
+uniform int uNL;
+const vec3 FOG_A = vec3(0.66, 0.50, 0.56);
+const vec3 FOG_B = vec3(0.96, 0.66, 0.50);
+vec3 fogCol(vec3 d) {
+  vec2 a = normalize(d.xz + 1e-5);
+  vec2 b = normalize(uSun.xz);
+  float s = max(dot(a, b), 0.0);
+  return mix(FOG_A, FOG_B, pow(s, 3.0) * 0.85);
+}
+float fogF(vec3 p) {
+  float d = length(p - uCam);
+  return 1.0 - exp(-pow(d * uFog, 1.6));
+}
+vec3 applyFog(vec3 c, vec3 p, float keep) {
+  vec3 v = p - uCam;
+  return mix(c, fogCol(v), fogF(p) * (1.0 - keep));
+}
+vec3 points(vec3 p, vec3 n) {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+    if (i >= uNL) break;
+    vec3 L = uL[i].xyz - p;
+    float d = length(L);
+    float a = max(0.0, 1.0 - d / uL[i].w);
+    acc += uLC[i] * a * a * (0.3 + 0.7 * max(dot(n, L / max(d, 1e-3)), 0.0));
+  }
+  return acc;
+}
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * noise(p); p *= 2.03; a *= 0.5; }
+  return s;
+}
+`;
+
+const LIT_VS = /* glsl */ `#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in vec4 aM0;
+layout(location=3) in vec4 aM1;
+layout(location=4) in vec4 aM2;
+layout(location=5) in vec4 aM3;
+layout(location=6) in vec4 aTint;
+layout(location=7) in vec4 aCol;
+uniform mat4 uVP;
+out vec3 vW;
+out vec3 vN;
+out vec3 vC;
+out float vE;
+void main() {
+  mat4 m = mat4(aM0, aM1, aM2, aM3);
+  vec4 w = m * vec4(aPos, 1.0);
+  vW = w.xyz;
+  vN = mat3(m) * aNor;
+  vC = aCol.rgb * aTint.rgb;
+  vE = max(aCol.a, aTint.a);
+  gl_Position = uVP * w;
+}`;
+
+const LIT_FS = /* glsl */ `#version 300 es
+${COMMON}
+in vec3 vW;
+in vec3 vN;
+in vec3 vC;
+in float vE;
+out vec4 o;
+void main() {
+  vec3 n = normalize(vN);
+  float d = dot(n, uLightDir);
+  float band = smoothstep(-0.02, 0.05, d) * 0.55 + smoothstep(0.5, 0.56, d) * 0.45;
+  vec3 sky = mix(vec3(0.22, 0.2, 0.34), vec3(0.6, 0.5, 0.6), n.y * 0.5 + 0.5);
+  vec3 c = vC * (sky * 0.8 + vec3(1.2, 0.86, 0.62) * band * 0.85) + vC * points(vW, n);
+  vec3 v = normalize(uCam - vW);
+  float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+  c += rim * fogCol(-v) * 0.3;
+  c = mix(c, vC * 1.7, vE);
+  o = vec4(applyFog(c, vW, vE * 0.8), 1.0);
+}`;
+
+const GROUND_VS = /* glsl */ `#version 300 es
+layout(location=0) in vec2 aPos;
+uniform mat4 uVP;
+out vec3 vW;
+void main() {
+  vW = vec3(aPos.x, 0.0, aPos.y);
+  gl_Position = uVP * vec4(vW, 1.0);
+}`;
+
+const GROUND_FS = /* glsl */ `#version 300 es
+${COMMON}
+in vec3 vW;
+out vec4 o;
+void main() {
+  vec2 p = vW.xz;
+  float n1 = fbm(p * 0.035);
+  float n2 = fbm(p * 0.13 + 7.0);
+  vec3 g = mix(vec3(0.26, 0.3, 0.22), vec3(0.42, 0.42, 0.27), n1);
+  g = mix(g, vec3(0.6, 0.5, 0.33), smoothstep(0.56, 0.74, n2) * 0.75);
+  // Brush strokes: noise stretched along one direction.
+  float st = noise(vec2(p.x * 0.9 + p.y * 0.35, (p.y * 0.9 - p.x * 0.35) * 2.6));
+  float st2 = noise(p * 2.2 + 13.0);
+  g *= 0.9 + 0.14 * st + 0.08 * st2;
+  float r = length(p);
+  float camp = 1.0 - smoothstep(8.0, 11.5, r + (n2 - 0.5) * 4.0);
+  g = mix(g, vec3(0.4, 0.33, 0.27) * (0.9 + 0.2 * st), camp);
+  float ring = 1.0 - smoothstep(0.0, 1.5, abs(r - 48.0 + (n1 - 0.5) * 2.5));
+  g = mix(g, vec3(0.34, 0.29, 0.27), ring * 0.55);
+  float d = max(uLightDir.y, 0.0);
+  vec3 c = g * (vec3(0.42, 0.38, 0.52) + vec3(1.15, 0.82, 0.6) * d * 0.95) + g * points(vW, vec3(0.0, 1.0, 0.0)) * 1.3;
+  o = vec4(applyFog(c, vW, 0.0), 1.0);
+}`;
+
+const SKY_VS = /* glsl */ `#version 300 es
+out vec2 vP;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+  vP = p;
+  gl_Position = vec4(p, 0.9999, 1.0);
+}`;
+
+const SKY_FS = /* glsl */ `#version 300 es
+${COMMON}
+uniform mat4 uInv;
+in vec2 vP;
+out vec4 o;
+float ridge(float az, float freq, float seed) {
+  vec2 q = vec2(cos(az), sin(az)) * freq + seed;
+  return fbm(q) + 0.35 * noise(q * 4.0);
+}
+void main() {
+  vec4 a = uInv * vec4(vP, 1.0, 1.0);
+  vec3 d = normalize(a.xyz / a.w - uCam);
+  float e = d.y;
+  vec3 fc = fogCol(d);
+  vec3 c = mix(fc, vec3(0.43, 0.33, 0.5), smoothstep(0.0, 0.3, e));
+  c = mix(c, vec3(0.1, 0.11, 0.23), smoothstep(0.22, 0.9, e));
+  float sd = max(dot(d, uSun), 0.0);
+  c += vec3(1.0, 0.6, 0.36) * pow(sd, 9.0) * 0.45 + vec3(1.0, 0.82, 0.6) * pow(sd, 80.0) * 0.55;
+  // Streaks of cloud lit pink toward the sun.
+  float az = atan(d.z, d.x);
+  float cl = fbm(vec2(cos(az), sin(az)) * 3.0 + vec2(e * 22.0, uTime * 0.003));
+  float band = smoothstep(0.06, 0.14, e) * (1.0 - smoothstep(0.24, 0.42, e));
+  vec3 cloudC = mix(vec3(0.5, 0.36, 0.5), vec3(1.0, 0.72, 0.58), pow(sd, 2.5));
+  c = mix(c, cloudC, smoothstep(0.55, 0.7, cl) * band * 0.7);
+  // The sun disc sits above the far ridges.
+  c = mix(c, vec3(1.0, 0.92, 0.76), smoothstep(0.99955, 0.9998, sd));
+  // Stars in the deepening blue.
+  vec3 sp = floor(d * 260.0);
+  float h = hash(sp.xy + sp.z * 17.0);
+  c += vec3(0.9, 0.9, 1.0) * step(0.9972, h) * smoothstep(0.3, 0.75, e) * (0.6 + 0.4 * sin(uTime * 0.002 + h * 90.0));
+  // Three paper-cut mountain layers, far to near, each misty at its foot.
+  float h0 = 0.075 + 0.07 * ridge(az, 1.6, 3.0);
+  float h1 = 0.045 + 0.055 * ridge(az, 2.6, 11.0);
+  float h2 = 0.015 + 0.04 * ridge(az, 4.5, 23.0);
+  vec3 l0 = mix(fc, vec3(0.58, 0.42, 0.56), 0.42);
+  vec3 l1 = mix(fc, vec3(0.38, 0.29, 0.44), 0.62);
+  vec3 l2 = mix(fc, vec3(0.2, 0.17, 0.27), 0.8);
+  if (e < h0) c = mix(l0, fc, (1.0 - smoothstep(0.0, h0, e)) * 0.5);
+  if (e < h1) c = mix(l1, fc, (1.0 - smoothstep(0.0, h1, e)) * 0.6);
+  if (e < h2) c = mix(l2, fc, (1.0 - smoothstep(0.0, h2, e)) * 0.7);
+  if (e < 0.0) c = fc;
+  o = vec4(c, 1.0);
+}`;
+
+const PART_VS = /* glsl */ `#version 300 es
+layout(location=0) in vec2 aQ;
+layout(location=1) in vec4 aP;
+layout(location=2) in vec4 aC;
+layout(location=3) in vec2 aK;
+uniform mat4 uVP;
+uniform vec3 uRight;
+uniform vec3 uUp;
+out vec2 vQ;
+out vec4 vC;
+out float vK;
+out float vS;
+out vec3 vW;
+void main() {
+  vec2 q = aQ;
+  if (aK.x > 0.5 && aK.x < 1.5) q *= vec2(1.0, 0.5);
+  float c = cos(aK.y), s = sin(aK.y);
+  vec2 r = vec2(q.x * c - q.y * s, q.x * s + q.y * c);
+  vec3 p = aP.xyz + (uRight * r.x + uUp * r.y) * aP.w;
+  vQ = aQ;
+  vC = aC;
+  vK = aK.x;
+  vS = aK.y;
+  vW = p;
+  gl_Position = uVP * vec4(p, 1.0);
+}`;
+
+const PART_FS = /* glsl */ `#version 300 es
+${COMMON}
+uniform float uAdd;
+in vec2 vQ;
+in vec4 vC;
+in float vK;
+in float vS;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float d = length(vQ);
+  float a;
+  if (vK < 0.5) a = pow(max(0.0, 1.0 - d), 1.6);
+  else if (vK < 1.5) a = 1.0 - smoothstep(0.85, 1.0, max(abs(vQ.x), abs(vQ.y)));
+  else a = step(d, 0.62 + 0.38 * noise(vQ * 2.5 + vS * 7.0));
+  if (a < 0.01) discard;
+  float f = fogF(vW);
+  if (uAdd > 0.5) o = vec4(vC.rgb * a * vC.a * (1.0 - f * 0.55), 1.0);
+  else o = vec4(mix(vC.rgb, fogCol(vW - uCam), f), a * vC.a);
+}`;
+
+const BEAM_VS = /* glsl */ `#version 300 es
+layout(location=0) in vec2 aQ;
+layout(location=1) in vec4 aA;
+layout(location=2) in vec4 aB;
+layout(location=3) in vec3 aC;
+uniform mat4 uVP;
+uniform vec3 uCam;
+out float vSide;
+out float vT;
+out vec3 vCol;
+out float vA;
+out vec3 vW;
+void main() {
+  vec3 p = mix(aA.xyz, aB.xyz, aQ.x);
+  vec3 axis = aB.xyz - aA.xyz;
+  vec3 side = normalize(cross(axis, uCam - p) + 1e-6);
+  p += side * aA.w * aQ.y;
+  vSide = aQ.y;
+  vT = aQ.x;
+  vCol = aC;
+  vA = aB.w;
+  vW = p;
+  gl_Position = uVP * vec4(p, 1.0);
+}`;
+
+const BEAM_FS = /* glsl */ `#version 300 es
+${COMMON}
+in float vSide;
+in float vT;
+in vec3 vCol;
+in float vA;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float k = 1.0 - abs(vSide);
+  k = k * k;
+  float tail = mix(0.25, 1.0, vT);
+  o = vec4(vCol * (k * 1.4) * vA * tail * (1.0 - fogF(vW) * 0.5), 1.0);
+}`;
+
+const DECAL_VS = /* glsl */ `#version 300 es
+layout(location=0) in vec2 aQ;
+layout(location=1) in vec4 aD;
+layout(location=2) in vec4 aC;
+layout(location=3) in float aK;
+uniform mat4 uVP;
+out vec2 vQ;
+out vec4 vC;
+out float vK;
+out float vS;
+out vec3 vW;
+void main() {
+  float c = cos(aD.w), s = sin(aD.w);
+  vec2 r = vec2(aQ.x * c - aQ.y * s, aQ.x * s + aQ.y * c) * aD.z;
+  vW = vec3(aD.x + r.x, 0.02 + aK * 0.004, aD.y + r.y);
+  vQ = aQ;
+  vC = aC;
+  vK = aK;
+  vS = aD.w;
+  gl_Position = uVP * vec4(vW, 1.0);
+}`;
+
+const DECAL_FS = /* glsl */ `#version 300 es
+${COMMON}
+in vec2 vQ;
+in vec4 vC;
+in float vK;
+in float vS;
+in vec3 vW;
+out vec4 o;
+void main() {
+  float d = length(vQ);
+  float a;
+  if (vK < 0.5) {
+    a = 1.0 - smoothstep(0.15, 1.0, d);
+  } else if (vK < 1.5) {
+    float ang = atan(vQ.y, vQ.x);
+    float edge = 0.45 + 0.4 * noise(vec2(ang * 2.2 + vS * 13.0, vS * 5.0));
+    a = step(d, edge);
+    // Droplets flung around the blot.
+    float drops = step(0.78, noise(vQ * 6.0 + vS * 31.0)) * step(d, 0.98);
+    a = max(a, drops);
+  } else {
+    a = (1.0 - smoothstep(0.2, 1.0, d + 0.25 * noise(vQ * 4.0 + vS)));
+  }
+  if (a < 0.01) discard;
+  o = vec4(mix(vC.rgb, fogCol(vW - uCam), fogF(vW)), a * vC.a);
+}`;
+
+const POST_VS = /* glsl */ `#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
+
+const POST_FS = /* glsl */ `#version 300 es
+precision highp float;
+uniform sampler2D uColor;
+uniform sampler2D uDepth;
+uniform vec2 uTexel;
+uniform float uTime;
+uniform float uHurt;
+uniform float uLow;
+uniform float uDead;
+uniform float uNear;
+uniform float uFar;
+in vec2 vUv;
+out vec4 o;
+float lin(float d) {
+  float z = d * 2.0 - 1.0;
+  return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+}
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  vec2 uv = vUv;
+  vec2 c = uv - 0.5;
+  float ca = 0.0012 + dot(c, c) * 0.006 + uHurt * 0.004;
+  vec3 col = vec3(texture(uColor, uv - c * ca).r, texture(uColor, uv).g, texture(uColor, uv + c * ca).b);
+  // Ink outlines where the depth jumps.
+  float d0 = lin(texture(uDepth, uv).r);
+  float dl = lin(texture(uDepth, uv - vec2(uTexel.x, 0.0)).r);
+  float dr = lin(texture(uDepth, uv + vec2(uTexel.x, 0.0)).r);
+  float du = lin(texture(uDepth, uv + vec2(0.0, uTexel.y)).r);
+  float dd = lin(texture(uDepth, uv - vec2(0.0, uTexel.y)).r);
+  float diff = max(max(abs(dl - d0), abs(dr - d0)), max(abs(du - d0), abs(dd - d0)));
+  float near = min(min(d0, min(dl, dr)), min(du, dd));
+  float edge = smoothstep(0.06, 0.16, diff / max(near, 0.05)) * (1.0 - smoothstep(25.0, 75.0, near));
+  col = mix(col, vec3(0.09, 0.06, 0.11), edge * 0.85);
+  // Grade: cool shadows, warm highlights, a little lift.
+  float l = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(col * vec3(0.92, 0.98, 1.08), col * vec3(1.06, 1.0, 0.92), smoothstep(0.2, 0.8, l));
+  col = col * 0.95 + vec3(0.025, 0.018, 0.035);
+  float sat = 1.08 - uLow * 0.55 - uDead * 0.8;
+  col = mix(vec3(l), col, sat);
+  // Paper: low-frequency blotches.
+  float paper = hash(floor(uv * vec2(160.0, 90.0)) + 3.0) * 0.5 + hash(floor(uv * vec2(43.0, 27.0))) * 0.5;
+  col *= 0.97 + 0.045 * paper;
+  // Vignette, wounds, grain.
+  float vig = smoothstep(0.85, 0.25, length(c * vec2(1.1, 1.0)));
+  col *= mix(0.62, 1.0, vig);
+  float wound = smoothstep(0.25, 0.75, length(c)) * max(uHurt, uLow * (0.55 + 0.25 * sin(uTime * 0.006)));
+  col = mix(col, vec3(0.45, 0.04, 0.08), wound * 0.75);
+  col += (hash(uv * 731.0 + fract(uTime * 0.001)) - 0.5) * 0.055;
+  o = vec4(col, 1.0);
+}`;
+
+// ---- geometry builders -----------------------------------------------------------------
+
+type Tris = number[];
+
+function boxTris(): Tris {
+  const v = (x: number, y: number, z: number) => [x - 0.5, y - 0.5, z - 0.5];
+  const quad = (a: number[], b: number[], c: number[], d: number[]) => [...a, ...b, ...c, ...a, ...c, ...d];
+  return [
+    ...quad(v(0, 0, 0), v(1, 0, 0), v(1, 1, 0), v(0, 1, 0)),
+    ...quad(v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1)),
+    ...quad(v(0, 0, 0), v(0, 0, 1), v(0, 1, 1), v(0, 1, 0)),
+    ...quad(v(1, 0, 0), v(1, 0, 1), v(1, 1, 1), v(1, 1, 0)),
+    ...quad(v(0, 1, 0), v(1, 1, 0), v(1, 1, 1), v(0, 1, 1)),
+    ...quad(v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1)),
+  ];
+}
+
+function frustumTris(seg: number, top: number): Tris {
+  const t: number[] = [];
+  for (let i = 0; i < seg; i++) {
+    const a0 = (i / seg) * Math.PI * 2;
+    const a1 = ((i + 1) / seg) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+    t.push(c0, 0, s0, c1, 0, s1, c1 * top, 1, s1 * top);
+    if (top > 0) {
+      t.push(c0, 0, s0, c1 * top, 1, s1 * top, c0 * top, 1, s0 * top);
+      t.push(0, 1, 0, c0 * top, 1, s0 * top, c1 * top, 1, s1 * top);
+    }
+    t.push(0, 0, 0, c1, 0, s1, c0, 0, s0);
+  }
+  return t;
+}
+
+function blobTris(rings: number, seg: number, rnd: () => number, rough: number): Tris {
+  const pts: number[][][] = [];
+  for (let i = 0; i <= rings; i++) {
+    const row: number[][] = [];
+    for (let j = 0; j < seg; j++) {
+      const th = (i / rings) * Math.PI;
+      const ph = (j / seg) * Math.PI * 2;
+      const k = i === 0 || i === rings ? 1 : 1 + (rnd() - 0.5) * rough;
+      row.push([Math.sin(th) * Math.cos(ph) * k, Math.cos(th) * k, Math.sin(th) * Math.sin(ph) * k]);
+    }
+    pts.push(row);
+  }
+  const t: number[] = [];
+  for (let i = 0; i < rings; i++) {
+    for (let j = 0; j < seg; j++) {
+      const a = pts[i][j], b = pts[i + 1][j], c = pts[i + 1][(j + 1) % seg], d = pts[i][(j + 1) % seg];
+      if (i > 0) t.push(...a, ...b, ...d);
+      if (i < rings - 1) t.push(...b, ...c, ...d);
+    }
+  }
+  return t;
+}
+
+const BOX = boxTris();
+
+/** Collects flat-shaded, vertex-coloured triangles into one static mesh. */
+class Geo {
+  data: number[] = [];
+
+  add(tris: Tris, m: Mat4, color: Vec3, e = 0, inside: Vec3 = [0, 0, 0]): void {
+    const ins = apply(m, inside[0], inside[1], inside[2]);
+    for (let t = 0; t < tris.length; t += 9) {
+      const p: number[][] = [];
+      for (let v = 0; v < 3; v++) {
+        const q = apply(m, tris[t + v * 3], tris[t + v * 3 + 1], tris[t + v * 3 + 2]);
+        p.push([q[0], q[1], q[2]]);
+      }
+      const ux = p[1][0] - p[0][0], uy = p[1][1] - p[0][1], uz = p[1][2] - p[0][2];
+      const vx = p[2][0] - p[0][0], vy = p[2][1] - p[0][1], vz = p[2][2] - p[0][2];
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      nx /= l; ny /= l; nz /= l;
+      const cx = (p[0][0] + p[1][0] + p[2][0]) / 3 - ins[0];
+      const cy = (p[0][1] + p[1][1] + p[2][1]) / 3 - ins[1];
+      const cz = (p[0][2] + p[1][2] + p[2][2]) / 3 - ins[2];
+      if (nx * cx + ny * cy + nz * cz < 0) {
+        nx = -nx; ny = -ny; nz = -nz;
+      }
+      for (const q of p) this.data.push(q[0], q[1], q[2], nx, ny, nz, color[0], color[1], color[2], e);
+    }
+  }
+
+  box(m: Mat4, color: Vec3, e = 0): void {
+    this.add(BOX, m, color, e);
+  }
+}
+
+const at = (base: Mat4, x: number, y: number, z: number, sx: number, sy: number, sz: number): Mat4 =>
+  scale(translate(clone(base), x, y, z), sx, sy, sz);
+
+const shade = (c: Vec3, k: number): Vec3 => [c[0] * k, c[1] * k, c[2] * k];
+const mixc = (a: Vec3, b: Vec3, k: number): Vec3 => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+const WHITE: Vec3 = [1, 1, 1];
+const INK: Vec3 = [0.1, 0.07, 0.12];
+
+// ---- effects --------------------------------------------------------------------------
+
+interface Particle {
+  x: number; y: number; z: number;
+  vx: number; vy: number; vz: number;
+  age: number; life: number;
+  size: number; grow: number;
+  c: Vec3; a: number;
+  kind: number;
+  add: boolean;
+  drag: number;
+  grav: number;
+  rot: number;
+  spin: number;
+}
+
+interface Beam { a: Vec3; b: Vec3; w: number; c: Vec3; age: number; life: number }
+interface Decal { x: number; z: number; size: number; rot: number; c: Vec3; a: number; kind: number; born: number }
+interface Light { x: number; y: number; z: number; r: number; c: Vec3; until: number; dur: number }
+interface Floater { x: number; y: number; z: number; text: string; color: string; t0: number; big: boolean }
+
+export class View {
+  readonly canvas: HTMLCanvasElement;
+  private overlay: HTMLCanvasElement;
+  private o2d: CanvasRenderingContext2D;
+  private gl: WebGL2RenderingContext;
+  private lit: Program;
+  private ground: Program;
+  private sky: Program;
+  private part: Program;
+  private beam: Program;
+  private decalP: Program;
+  private post: Program;
+  private staticVao: WebGLVertexArrayObject;
+  private staticCount: number;
+  private boxVao: WebGLVertexArrayObject;
+  private instBuf: WebGLBuffer;
+  private inst = new Float32Array(MAX_INST * INST_FLOATS);
+  private nInst = 0;
+  private groundVao: WebGLVertexArrayObject;
+  private emptyVao: WebGLVertexArrayObject;
+  private partVao: WebGLVertexArrayObject;
+  private partBuf: WebGLBuffer;
+  private partData = new Float32Array(MAX_PART * 10);
+  private beamVao: WebGLVertexArrayObject;
+  private beamBuf: WebGLBuffer;
+  private beamData = new Float32Array(MAX_BEAMS * 11);
+  private decalVao: WebGLVertexArrayObject;
+  private decalBuf: WebGLBuffer;
+  private decalData = new Float32Array((MAX_DECALS + 200) * 9);
+  private fbo: WebGLFramebuffer | null = null;
+  private colorTex: WebGLTexture | null = null;
+  private depthTex: WebGLTexture | null = null;
+  private fw = 0;
+  private fh = 0;
+  private dpr = 1;
+
+  private particles: Particle[] = [];
+  private beams: Beam[] = [];
+  private decals: Decal[] = [];
+  private lights: Light[] = [];
+  private floaters: Floater[] = [];
+  /** Additive glows rebuilt every frame (eyes, lanterns, muzzles). */
+  private glows: { x: number; y: number; z: number; s: number; c: Vec3; a: number }[] = [];
+  private frameDecals: Decal[] = [];
+
+  private vp: Mat4 = identity();
+  private camM: Mat4 = identity();
+  private gunM: Mat4 = identity();
+  private eyeV: Vec3 = [0, EYE, 0];
+  private sway = { x: 0, y: 0, yaw: 0, pitch: 0 };
+  private swap = 0;
+  private roller = 0;
+  private sun: Vec3;
+  private lightDir: Vec3;
+  private zcol = new Map<number, { skin: Vec3; cloth: Vec3; pants: Vec3; eyes: Vec3 }>();
+  private ro: ResizeObserver;
+
+  constructor(
+    private game: Game,
+    root: HTMLElement,
+  ) {
+    this.canvas = document.createElement("canvas");
+    this.canvas.className = "hz-canvas";
+    this.overlay = document.createElement("canvas");
+    this.overlay.className = "hz-overlay";
+    root.append(this.canvas, this.overlay);
+    const gl = this.canvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
+    if (!gl) throw new Error("WebGL2 unavailable");
+    this.gl = gl;
+    this.o2d = this.overlay.getContext("2d")!;
+
+    const sunA = -0.9;
+    const sunE = 0.11;
+    this.sun = norm([Math.cos(sunA) * Math.cos(sunE), Math.sin(sunE), Math.sin(sunA) * Math.cos(sunE)]);
+    this.lightDir = norm([Math.cos(sunA), 0.75, Math.sin(sunA)]);
+
+    this.lit = program(gl, LIT_VS, LIT_FS);
+    this.ground = program(gl, GROUND_VS, GROUND_FS);
+    this.sky = program(gl, SKY_VS, SKY_FS);
+    this.part = program(gl, PART_VS, PART_FS);
+    this.beam = program(gl, BEAM_VS, BEAM_FS);
+    this.decalP = program(gl, DECAL_VS, DECAL_FS);
+    this.post = program(gl, POST_VS, POST_FS);
+
+    // Static scenery, merged into one mesh.
+    const geo = this.buildScenery();
+    const sdata = new Float32Array(geo.data);
+    this.staticCount = sdata.length / 10;
+    this.staticVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.staticVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, sdata, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribPointer(7, 4, gl.FLOAT, false, 40, 24);
+
+    // One unit box, instanced for every moving body part.
+    const boxGeo = new Geo();
+    boxGeo.box(identity(), WHITE);
+    const bdata = new Float32Array(boxGeo.data);
+    this.boxVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.boxVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, bdata, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+    this.instBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.inst.byteLength, gl.DYNAMIC_DRAW);
+    for (let i = 0; i < 5; i++) {
+      gl.enableVertexAttribArray(2 + i);
+      gl.vertexAttribPointer(2 + i, 4, gl.FLOAT, false, INST_FLOATS * 4, i * 16);
+      gl.vertexAttribDivisor(2 + i, 1);
+    }
+
+    // The ground: one big quad, shaded procedurally.
+    this.groundVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.groundVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    const G = 600;
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-G, -G, G, -G, G, G, -G, -G, G, G, -G, G]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    this.emptyVao = gl.createVertexArray()!;
+
+    const quad = new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]);
+    const beamQuad = new Float32Array([0, -1, 1, -1, 1, 1, 0, -1, 1, 1, 0, 1]);
+    const instanced = (corners: Float32Array, layout: number[], data: Float32Array): [WebGLVertexArrayObject, WebGLBuffer] => {
+      const vao = gl.createVertexArray()!;
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, corners, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      const buf = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, data.byteLength, gl.DYNAMIC_DRAW);
+      const stride = layout.reduce((a, b) => a + b, 0) * 4;
+      let off = 0;
+      layout.forEach((n, i) => {
+        gl.enableVertexAttribArray(1 + i);
+        gl.vertexAttribPointer(1 + i, n, gl.FLOAT, false, stride, off);
+        gl.vertexAttribDivisor(1 + i, 1);
+        off += n * 4;
+      });
+      return [vao, buf];
+    };
+    [this.partVao, this.partBuf] = instanced(quad, [4, 4, 2], this.partData);
+    [this.beamVao, this.beamBuf] = instanced(beamQuad, [4, 4, 3], this.beamData);
+    [this.decalVao, this.decalBuf] = instanced(quad, [4, 4, 1], this.decalData);
+    gl.bindVertexArray(null);
+
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(this.canvas);
+    this.resize();
+  }
+
+  destroy(): void {
+    this.ro.disconnect();
+    this.canvas.remove();
+    this.overlay.remove();
+    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+  }
+
+  private resize(): void {
+    const gl = this.gl;
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * this.dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * this.dpr));
+    this.overlay.width = Math.floor(this.canvas.clientWidth * this.dpr);
+    this.overlay.height = Math.floor(this.canvas.clientHeight * this.dpr);
+    if (w === this.fw && h === this.fh) return;
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.fw = w;
+    this.fh = h;
+    if (this.colorTex) gl.deleteTexture(this.colorTex);
+    if (this.depthTex) gl.deleteTexture(this.depthTex);
+    if (this.fbo) gl.deleteFramebuffer(this.fbo);
+    this.colorTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.depthTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.colorTex, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.depthTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  // ---- the static world ------------------------------------------------------------------
+
+  private buildScenery(): Geo {
+    const g = new Geo();
+    const rnd = mulberry32(77);
+    const pick = (list: string[]) => rgb(list[Math.floor(rnd() * list.length)]);
+    for (const p of MAP.props) {
+      const base = rotateY(translate(identity(), p.x, 0, p.z), p.rot);
+      const s = p.s;
+      switch (p.kind) {
+        case "tree": {
+          const bark = pick(["#3b302c", "#2f2a2c", "#453630"]);
+          g.add(frustumTris(6, 0.4), scale(clone(base), 0.3 * s, 4.4 * s, 0.3 * s), bark, 0, [0, 0.4, 0]);
+          const leafy = rnd() < 0.45;
+          const nb = 4 + Math.floor(rnd() * 3);
+          for (let k = 0; k < nb; k++) {
+            const h = (1.8 + k * 0.55 + rnd() * 0.3) * s;
+            const len = (1.5 - k * 0.15 + rnd() * 0.4) * s;
+            const m = rotateZ(rotateY(translate(clone(base), 0, h, 0), k * 2.3 + rnd()), 0.6 + rnd() * 0.5);
+            g.box(at(m, 0, len / 2, 0, 0.11 * s, len, 0.11 * s), bark);
+            const twig = rotateZ(translate(clone(m), 0, len * 0.7, 0), -0.7);
+            g.box(at(twig, 0, len * 0.25, 0, 0.06 * s, len * 0.5, 0.06 * s), bark);
+            if (leafy && rnd() < 0.8) {
+              const leaf = pick(["#8e3a34", "#b0623a", "#a3833f", "#7a3046"]);
+              const tip = translate(clone(m), 0, len, 0);
+              g.add(blobTris(3, 5, rnd, 0.5), scale(tip, 0.75 * s, 0.6 * s, 0.75 * s), leaf);
+            }
+          }
+          break;
+        }
+        case "rock": {
+          const c = pick(["#6e6873", "#5f5d68", "#7a7078"]);
+          g.add(blobTris(3, 6, rnd, 0.45), scale(translate(clone(base), 0, 0.25 * s, 0), 1.3 * s, 0.85 * s, 1.1 * s), c);
+          break;
+        }
+        case "stone": {
+          const m = rotateZ(clone(base), (rnd() - 0.5) * 0.12);
+          g.add(frustumTris(4, 0.68), scale(clone(m), 0.75 * s, 3.3 * s, 0.5 * s), rgb("#8b8494"), 0, [0, 0.4, 0]);
+          // A faint rune on each stone.
+          g.box(at(m, 0, 1.6 * s, 0.33 * s, 0.08 * s, 0.9 * s, 0.05), rgb("#7fe8d6"), 0.75);
+          g.box(at(m, 0, 1.75 * s, 0.33 * s, 0.4 * s, 0.07 * s, 0.05), rgb("#7fe8d6"), 0.75);
+          break;
+        }
+        case "lantern": {
+          const wood = rgb("#3a2a20");
+          g.box(at(base, 0, 1.25, 0, 0.14, 2.5, 0.14), wood);
+          g.box(at(base, 0.28, 2.42, 0, 0.62, 0.08, 0.08), wood);
+          g.box(at(base, 0.52, 2.12, 0, 0.26, 0.34, 0.26), rgb("#ffc27a"), 1);
+          g.box(at(base, 0.52, 2.32, 0, 0.32, 0.06, 0.32), rgb("#2a221c"));
+          break;
+        }
+        case "sandbag": {
+          const m = rotateY(translate(identity(), p.x, 0, p.z), p.rot - Math.PI / 2);
+          for (let k = -1; k <= 1; k++) g.box(at(m, k * 0.64, 0.2, 0, 0.62, 0.4, 0.6), pick(["#a08f6c", "#94845f", "#ab9a76"]));
+          for (const k of [-0.5, 0.5]) g.box(at(m, k * 0.64, 0.58, 0, 0.6, 0.36, 0.56), pick(["#a08f6c", "#94845f", "#ab9a76"]));
+          break;
+        }
+        case "crate": {
+          const wood = rgb("#7d5b3b");
+          const dark = rgb("#4e3826");
+          g.box(at(base, 0, 0.5, 0, 1.1, 1.0, 1.1), wood);
+          for (const [x, z] of [[-0.53, -0.53], [0.53, -0.53], [-0.53, 0.53], [0.53, 0.53]]) g.box(at(base, x, 0.5, z, 0.1, 1.02, 0.1), dark);
+          g.box(at(base, 0, 1.0, 0, 1.14, 0.06, 0.2), dark);
+          // Bundles of cash waiting for the shredder.
+          for (let k = 0; k < 3; k++) g.box(at(base, (k - 1) * 0.3, 1.08, 0.25, 0.26, 0.1, 0.14), rgb(k % 2 ? "#9bbf7e" : "#c8dca8"));
+          break;
+        }
+        case "post": {
+          const m = rotateZ(clone(base), p.rot * 0.4);
+          g.box(at(m, 0, 0.7 * s, 0, 0.16, 1.4 * s, 0.16), rgb("#4b3d31"));
+          break;
+        }
+        case "tuft": {
+          const n = 3 + Math.floor(rnd() * 3);
+          for (let k = 0; k < n; k++) {
+            const c = pick(["#6b7344", "#a89a5c", "#8a5a3a", "#5d6a44", "#b0a46a"]);
+            const m = rotateZ(rotateY(clone(base), k * 1.7), (rnd() - 0.5) * 0.7);
+            g.add(frustumTris(3, 0), scale(m, 0.07 * s, (0.4 + rnd() * 0.5) * s, 0.07 * s), c, 0, [0, 0.3, 0]);
+          }
+          break;
+        }
+      }
+    }
+    // The money shredder in the middle of the camp.
+    const o = identity();
+    const body = rgb("#2f4650");
+    const brass = rgb("#c9a45c");
+    for (const [x, z] of [[-0.85, -0.55], [0.85, -0.55], [-0.85, 0.55], [0.85, 0.55]]) g.box(at(o, x, 0.15, z, 0.2, 0.3, 0.2), rgb("#1f2a30"));
+    g.box(at(o, 0, 0.8, 0, 2.0, 1.0, 1.4), body);
+    g.box(at(o, 0, 1.45, 0, 2.2, 0.3, 1.6), rgb("#3d5a63"));
+    g.box(at(o, 0, 1.3, 0, 2.24, 0.06, 1.64), brass);
+    g.add(frustumTris(4, 1.6), scale(rotateY(translate(clone(o), 0, 1.6, 0), Math.PI / 4), 0.65, 0.55, 0.45), brass, 0, [0, 0.4, 0]);
+    g.box(at(o, 0, 0.85, 0.71, 1.1, 0.42, 0.04), rgb("#9fe08a"), 0.7);
+    g.box(at(o, 0, 0.85, 0.72, 1.2, 0.5, 0.02), rgb("#1b2326"));
+    g.box(at(o, 0.75, 2.0, -0.45, 0.24, 1.0, 0.24), rgb("#232b2f"));
+    g.box(at(o, 0.75, 2.55, -0.45, 0.32, 0.1, 0.32), brass);
+    // A heap of shredded paper at its feet.
+    for (let k = 0; k < 22; k++) {
+      const a = rnd() * Math.PI * 2;
+      const r = 1.3 + rnd() * 0.9;
+      const m = rotateY(translate(identity(), Math.cos(a) * r, 0.04, Math.sin(a) * r), rnd() * 3);
+      g.box(at(m, 0, 0, 0, 0.5 * (0.5 + rnd()), 0.06, 0.16), rgb(rnd() < 0.5 ? "#c8dca8" : "#e6e0c6"));
+    }
+    return g;
+  }
+
+  // ---- effects API (called by the game) ------------------------------------------------------
+
+  muzzle(): Vec3 {
+    const w = this.game.weapon;
+    const p = apply(this.gunM, w.muzzle[0], w.muzzle[1], w.muzzle[2]);
+    return [p[0], p[1], p[2]];
+  }
+
+  tracer(from: Vec3 | number[], to: Vec3 | number[], w: Weapon): void {
+    if (w.tracerWidth <= 0) return;
+    const rail = w.id === 8;
+    this.beams.push({ a: [from[0], from[1], from[2]], b: [to[0], to[1], to[2]], w: w.tracerWidth, c: rgb(w.tracer), age: 0, life: rail ? 0.5 : w.id === 5 ? 0.18 : 0.07 });
+    if (rail) {
+      for (let i = 0; i < 40; i++) {
+        const k = Math.random();
+        this.spark(from[0] + (to[0] - from[0]) * k, from[1] + (to[1] - from[1]) * k, from[2] + (to[2] - from[2]) * k, rgb("#9ff6ff"), 0.6, 0.12);
+      }
+    }
+    this.light(from[0], from[1], from[2], w.tracer, rail ? 14 : 7, rail ? 160 : 60);
+  }
+
+  light(x: number, y: number, z: number, color: string, r: number, ms: number): void {
+    const now = this.game.net.now();
+    this.lights.push({ x, y, z, r, c: shade(rgb(color), 2.2), until: now + ms, dur: ms });
+    if (this.lights.length > 24) this.lights.shift();
+  }
+
+  private spark(x: number, y: number, z: number, c: Vec3, speed: number, life: number): void {
+    this.emit({
+      x, y, z, vx: (Math.random() - 0.5) * speed, vy: Math.random() * speed, vz: (Math.random() - 0.5) * speed,
+      life, size: 0.06, grow: 0, c, a: 1, kind: 0, add: true, drag: 1, grav: 0,
+    });
+  }
+
+  private emit(p: Partial<Particle> & { x: number; y: number; z: number }): void {
+    if (this.particles.length >= MAX_PART) return;
+    this.particles.push({
+      vx: 0, vy: 0, vz: 0, age: 0, life: 1, size: 0.2, grow: 0, c: WHITE, a: 1, kind: 0, add: false, drag: 0, grav: 0,
+      rot: Math.random() * 6.28, spin: 0, ...p,
+    });
+  }
+
+  dust(x: number, y: number, z: number): void {
+    for (let i = 0; i < 5; i++) {
+      this.emit({
+        x, y, z, vx: (Math.random() - 0.5) * 2, vy: Math.random() * 1.6, vz: (Math.random() - 0.5) * 2,
+        life: 0.5 + Math.random() * 0.4, size: 0.12, grow: 0.5, c: rgb("#b8a48a"), a: 0.6, drag: 2.5, grav: 1,
+      });
+    }
+  }
+
+  /** Ink spatter where a round lands in a zombie. */
+  splash(x: number, y: number, z: number, n: number): void {
+    for (let i = 0; i < n; i++) {
+      this.emit({
+        x, y, z, vx: (Math.random() - 0.5) * 4, vy: Math.random() * 3, vz: (Math.random() - 0.5) * 4,
+        life: 0.5 + Math.random() * 0.4, size: 0.07 + Math.random() * 0.08, grow: -0.05,
+        c: Math.random() < 0.3 ? rgb("#8e2c3a") : rgb("#24172a"), a: 1, kind: 2, drag: 1.5, grav: 9,
+      });
+    }
+  }
+
+  /** A zombie falls apart into ink and ash. */
+  burstInk(x: number, z: number, size: number): void {
+    for (let i = 0; i < 26; i++) {
+      this.emit({
+        x: x + (Math.random() - 0.5) * 0.5 * size, y: (0.4 + Math.random() * 1.3) * size, z: z + (Math.random() - 0.5) * 0.5 * size,
+        vx: (Math.random() - 0.5) * 5, vy: 1 + Math.random() * 4, vz: (Math.random() - 0.5) * 5,
+        life: 0.6 + Math.random() * 0.6, size: (0.1 + Math.random() * 0.14) * size, grow: -0.08,
+        c: Math.random() < 0.25 ? rgb("#8e2c3a") : rgb("#1e1424"), a: 1, kind: 2, drag: 1.2, grav: 10,
+      });
+    }
+    for (let i = 0; i < 10; i++) {
+      this.emit({
+        x: x + (Math.random() - 0.5) * size, y: Math.random() * 1.6 * size, z: z + (Math.random() - 0.5) * size,
+        vx: (Math.random() - 0.5) * 0.6, vy: 0.6 + Math.random() * 0.8, vz: (Math.random() - 0.5) * 0.6,
+        life: 1.6 + Math.random(), size: 0.25 * size, grow: 0.5, c: rgb("#8a8090"), a: 0.45, drag: 0.6, grav: -0.1,
+      });
+    }
+  }
+
+  decal(x: number, z: number, kind: number, size: number): void {
+    const c = kind === 2 ? rgb("#1c1418") : Math.random() < 0.3 ? rgb("#5a1c28") : rgb("#1e1424");
+    this.decals.push({ x, z, size, rot: Math.random() * 6.28, c, a: kind === 2 ? 0.75 : 0.85, kind, born: this.game.net.now() });
+    if (this.decals.length > MAX_DECALS) this.decals.shift();
+  }
+
+  floater(x: number, y: number, z: number, text: string, color: string, big: boolean): void {
+    this.floaters.push({ x, y, z, text, color, t0: this.game.net.now(), big });
+    if (this.floaters.length > 60) this.floaters.shift();
+  }
+
+  flame(from: Vec3 | number[], dir: number[], range: number, mine: boolean): void {
+    for (let i = 0; i < (mine ? 4 : 3); i++) {
+      const s = 0.18;
+      const vx = dir[0] + (Math.random() - 0.5) * s;
+      const vy = dir[1] + (Math.random() - 0.5) * s;
+      const vz = dir[2] + (Math.random() - 0.5) * s;
+      const sp = range * (2.4 + Math.random() * 0.8);
+      this.emit({
+        x: from[0], y: from[1], z: from[2], vx: vx * sp, vy: vy * sp + 0.5, vz: vz * sp, life: 0.32 + Math.random() * 0.12,
+        size: 0.12, grow: 2.6, c: Math.random() < 0.5 ? rgb("#ff8a3d") : rgb("#ffcf6b"), a: 0.9, add: true, drag: 3.2, grav: -2,
+      });
+    }
+    if (Math.random() < 0.4) {
+      this.emit({
+        x: from[0] + dir[0] * range * 0.6, y: from[1] + dir[1] * range * 0.6 + 0.3, z: from[2] + dir[2] * range * 0.6,
+        vx: (Math.random() - 0.5), vy: 1.2, vz: (Math.random() - 0.5), life: 1.2, size: 0.4, grow: 1.4, c: rgb("#3a2e36"), a: 0.35, drag: 1, grav: -0.4,
+      });
+    }
+    this.light(from[0] + dir[0] * 3, from[1], from[2] + dir[2] * 3, "#ff8a3d", 9, 70);
+  }
+
+  smoke(x: number, y: number, z: number): void {
+    this.emit({ x, y, z, life: 0.6, size: 0.1, grow: 0.5, c: rgb("#9a8e96"), a: 0.4, drag: 1, grav: -0.3 });
+    this.emit({ x, y, z, life: 0.08, size: 0.25, c: rgb("#ffb36b"), a: 0.9, add: true });
+  }
+
+  explosion(x: number, y: number, z: number): void {
+    for (let i = 0; i < 34; i++) {
+      const a = Math.random() * 6.28;
+      const e = Math.random() * 1.4;
+      const sp = 3 + Math.random() * 7;
+      this.emit({
+        x, y, z, vx: Math.cos(a) * Math.cos(e) * sp, vy: Math.sin(e) * sp, vz: Math.sin(a) * Math.cos(e) * sp,
+        life: 0.35 + Math.random() * 0.3, size: 0.5, grow: 2.2, c: Math.random() < 0.5 ? rgb("#ff7a2a") : rgb("#ffd27a"), a: 1, add: true, drag: 3,
+      });
+    }
+    for (let i = 0; i < 18; i++) {
+      this.emit({
+        x: x + (Math.random() - 0.5) * 2, y: y + Math.random(), z: z + (Math.random() - 0.5) * 2,
+        vx: (Math.random() - 0.5) * 2, vy: 1.5 + Math.random() * 2, vz: (Math.random() - 0.5) * 2,
+        life: 1.6 + Math.random(), size: 0.9, grow: 1.6, c: rgb("#3b3040"), a: 0.55, drag: 1.2, grav: -0.3,
+      });
+    }
+    for (let i = 0; i < 20; i++) this.spark(x, y, z, rgb("#ffe0a0"), 14, 0.5);
+    this.light(x, y + 1, z, "#ff9a4a", 18, 450);
+    this.decal(x, z, 2, 2.6);
+  }
+
+  /** Bills fly out of the shredder: the pool was spent. */
+  shred(cost: number): void {
+    const n = Math.max(24, Math.min(160, Math.round(cost / 35)));
+    for (let i = 0; i < n; i++) {
+      this.emit({
+        x: (Math.random() - 0.5) * 0.6, y: 2.1, z: (Math.random() - 0.5) * 0.4,
+        vx: (Math.random() - 0.5) * 5, vy: 4 + Math.random() * 6, vz: (Math.random() - 0.5) * 5,
+        life: 2.5 + Math.random() * 2, size: 0.12, c: rgb(["#c8dca8", "#9bbf7e", "#e6e0c6"][i % 3]), a: 1, kind: 1,
+        drag: 1.4, grav: 2.2, spin: (Math.random() - 0.5) * 12,
+      });
+    }
+    this.light(0, 2.4, 0, "#b8ff9a", 12, 600);
+  }
+
+  // ---- the frame --------------------------------------------------------------------------
+
+  draw(now: number, dt: number): void {
+    const gl = this.gl;
+    const game = this.game;
+    if (!this.fbo) return;
+    const me = game.me;
+    const aspect = this.fw / this.fh;
+
+    // Camera: yaw/pitch from the player, with shake and a tilt when down.
+    const shake = game.shake * 0.02;
+    const yaw = me.yaw + (Math.random() - 0.5) * shake;
+    const pitch = me.pitch + (Math.random() - 0.5) * shake;
+    this.eyeV = game.eye();
+    const cam = rotateX(rotateY(translate(identity(), this.eyeV[0], this.eyeV[1], this.eyeV[2]), -yaw), pitch);
+    if (!me.alive) rotateZ(cam, 0.35);
+    this.camM = cam;
+    const view = invert(cam) ?? identity();
+    const proj = perspective(FOV, aspect, NEAR, FAR);
+    this.vp = mul(proj, view);
+    const inv = invert(this.vp) ?? identity();
+
+    this.updateGun(now, dt);
+    this.updateEffects(now, dt);
+
+    // Instances: zombies, survivors, the gun, shredder rollers.
+    this.nInst = 0;
+    this.glows.length = 0;
+    this.frameDecals.length = 0;
+    for (const z of game.zviews.values()) this.drawZombie(z, now);
+    for (const s of game.survivors.values()) if (game.net.peers.has(s.id)) this.drawSurvivor(s);
+    this.drawRollers(now, dt);
+    if (me.alive) this.drawGun();
+    for (const [x, z] of LANTERNS) {
+      const f = 0.8 + 0.2 * Math.sin(now * 0.013 + x) * Math.sin(now * 0.007 + z);
+      this.glows.push({ x: x + 0.52, y: 2.12, z, s: 0.9, c: rgb("#ffb46a"), a: 0.55 * f });
+    }
+    for (const g of game.grenades) this.glows.push({ x: g.x, y: g.y, z: g.z, s: 0.35, c: rgb("#ffb36b"), a: 1 });
+    for (const sh of game.shells) {
+      const left = (sh.t - now) / 1000;
+      if (left < 0.7) {
+        const y = left * 60;
+        this.beams.push({ a: [sh.x, y + 6, sh.z], b: [sh.x, y, sh.z], w: 0.12, c: rgb("#ffd27a"), age: 0, life: 0.02 });
+      }
+    }
+
+    // Lights: lanterns plus the brightest transient ones.
+    const lights: { x: number; y: number; z: number; r: number; c: Vec3 }[] = [];
+    for (const [x, z] of LANTERNS) {
+      const f = 0.85 + 0.15 * Math.sin(now * 0.011 + x * 3);
+      lights.push({ x: x + 0.52, y: 2.1, z, r: 11, c: shade(rgb("#ffb46a"), 1.1 * f) });
+    }
+    lights.push({ x: 0, y: 1.2, z: 1.2, r: 6, c: shade(rgb("#9fe08a"), 0.6 + (now - game.shredAt < 1500 ? 1.2 : 0)) });
+    const live = this.lights.filter((l) => l.until > now);
+    live.sort((a, b) => dist2(a, this.eyeV) - dist2(b, this.eyeV));
+    for (const l of live) {
+      if (lights.length >= MAX_LIGHTS) break;
+      const k = (l.until - now) / l.dur;
+      lights.push({ x: l.x, y: l.y, z: l.z, r: l.r, c: shade(l.c, k) });
+    }
+    const L = new Float32Array(MAX_LIGHTS * 4);
+    const LC = new Float32Array(MAX_LIGHTS * 3);
+    lights.forEach((l, i) => {
+      L.set([l.x, l.y, l.z, l.r], i * 4);
+      LC.set(l.c, i * 3);
+    });
+
+    const common = (p: Program) => {
+      gl.useProgram(p.prog);
+      gl.uniformMatrix4fv(p.u("uVP"), false, this.vp);
+      gl.uniform3fv(p.u("uCam"), this.eyeV);
+      gl.uniform3fv(p.u("uSun"), this.sun);
+      gl.uniform3fv(p.u("uLightDir"), this.lightDir);
+      gl.uniform1f(p.u("uFog"), 0.0155);
+      gl.uniform1f(p.u("uTime"), now % 1e6);
+      gl.uniform4fv(p.u("uL"), L);
+      gl.uniform3fv(p.u("uLC"), LC);
+      gl.uniform1i(p.u("uNL"), lights.length);
+    };
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.viewport(0, 0, this.fw, this.fh);
+    gl.depthMask(true);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // Sky.
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    common(this.sky);
+    gl.uniformMatrix4fv(this.sky.u("uInv"), false, inv);
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Opaque world.
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.CULL_FACE);
+    common(this.ground);
+    gl.bindVertexArray(this.groundVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    common(this.lit);
+    gl.bindVertexArray(this.staticVao);
+    gl.vertexAttrib4f(2, 1, 0, 0, 0);
+    gl.vertexAttrib4f(3, 0, 1, 0, 0);
+    gl.vertexAttrib4f(4, 0, 0, 1, 0);
+    gl.vertexAttrib4f(5, 0, 0, 0, 1);
+    gl.vertexAttrib4f(6, 1, 1, 1, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, this.staticCount);
+
+    if (this.nInst) {
+      gl.bindVertexArray(this.boxVao);
+      gl.vertexAttrib4f(7, 1, 1, 1, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.inst, 0, this.nInst * INST_FLOATS);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, this.nInst);
+    }
+
+    // Ground decals: shadows and ink.
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    const decals = [...this.decals, ...this.frameDecals];
+    const nd = Math.min(decals.length, MAX_DECALS + 200);
+    if (nd) {
+      for (let i = 0; i < nd; i++) {
+        const d = decals[i];
+        const fade = d.born ? Math.max(0, 1 - (now - d.born) / 90000) : 1;
+        this.decalData.set([d.x, d.z, d.size, d.rot, d.c[0], d.c[1], d.c[2], d.a * fade, d.kind], i * 9);
+      }
+      common(this.decalP);
+      gl.bindVertexArray(this.decalVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.decalBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.decalData, 0, nd * 9);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, nd);
+    }
+
+    // Particles: blended first, then the additive glows.
+    const right: Vec3 = [cam[0], cam[1], cam[2]];
+    const up: Vec3 = [cam[4], cam[5], cam[6]];
+    const drawParts = (add: boolean) => {
+      let n = 0;
+      const pd = this.partData;
+      for (const p of this.particles) {
+        if (p.add !== add || n >= MAX_PART) continue;
+        const k = p.age / p.life;
+        const fade = add ? 1 - k : Math.min(1, (1 - k) * 2.5);
+        pd.set([p.x, p.y, p.z, Math.max(0.01, p.size + p.grow * p.age), p.c[0], p.c[1], p.c[2], p.a * fade, p.kind, p.rot], n * 10);
+        n++;
+      }
+      if (add) {
+        for (const g of this.glows) {
+          if (n >= MAX_PART) break;
+          pd.set([g.x, g.y, g.z, g.s, g.c[0], g.c[1], g.c[2], g.a, 0, 0], n * 10);
+          n++;
+        }
+      }
+      if (!n) return;
+      common(this.part);
+      gl.uniform3fv(this.part.u("uRight"), right);
+      gl.uniform3fv(this.part.u("uUp"), up);
+      gl.uniform1f(this.part.u("uAdd"), add ? 1 : 0);
+      gl.bindVertexArray(this.partVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.partBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, pd, 0, n * 10);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
+    };
+    drawParts(false);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    drawParts(true);
+
+    const nb = Math.min(this.beams.length, MAX_BEAMS);
+    if (nb) {
+      for (let i = 0; i < nb; i++) {
+        const b = this.beams[i];
+        const k = 1 - b.age / b.life;
+        this.beamData.set([b.a[0], b.a[1], b.a[2], b.w * (0.6 + 0.4 * k), b.b[0], b.b[1], b.b[2], k, b.c[0], b.c[1], b.c[2]], i * 11);
+      }
+      common(this.beam);
+      gl.bindVertexArray(this.beamVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.beamBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.beamData, 0, nb * 11);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, nb);
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+
+    // Post to the screen.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.fw, this.fh);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(this.post.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
+    gl.uniform1i(this.post.u("uColor"), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.depthTex);
+    gl.uniform1i(this.post.u("uDepth"), 1);
+    gl.uniform2f(this.post.u("uTexel"), 1 / this.fw, 1 / this.fh);
+    gl.uniform1f(this.post.u("uTime"), now % 1e6);
+    gl.uniform1f(this.post.u("uHurt"), game.hurt);
+    gl.uniform1f(this.post.u("uLow"), me.alive ? Math.max(0, 1 - me.hp / (game.maxHp * 0.35)) : 0);
+    gl.uniform1f(this.post.u("uDead"), me.alive ? 0 : 1);
+    gl.uniform1f(this.post.u("uNear"), NEAR);
+    gl.uniform1f(this.post.u("uFar"), FAR);
+    gl.bindVertexArray(this.emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE0);
+
+    this.drawOverlay(now);
+  }
+
+  private updateEffects(now: number, dt: number): void {
+    const ps = this.particles;
+    for (let i = ps.length - 1; i >= 0; i--) {
+      const p = ps[i];
+      p.age += dt;
+      if (p.age >= p.life) {
+        ps[i] = ps[ps.length - 1];
+        ps.pop();
+        continue;
+      }
+      const drag = Math.exp(-p.drag * dt);
+      p.vx *= drag;
+      p.vz *= drag;
+      p.vy = p.vy * drag - p.grav * dt;
+      if (p.kind === 1) {
+        // Paper flutters as it falls.
+        p.vx += Math.sin(p.age * 7 + p.rot) * 6 * dt;
+        p.vz += Math.cos(p.age * 5 + p.rot) * 6 * dt;
+        p.vy = Math.max(p.vy, -1.2);
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      p.rot += p.spin * dt;
+      if (p.y < 0.02 && p.grav > 0) {
+        p.y = 0.02;
+        p.vy = 0;
+        p.vx *= 0.5;
+        p.vz *= 0.5;
+        if (p.kind === 1) p.spin = 0;
+      }
+    }
+    for (let i = this.beams.length - 1; i >= 0; i--) {
+      this.beams[i].age += dt;
+      if (this.beams[i].age >= this.beams[i].life) this.beams.splice(i, 1);
+    }
+    this.lights = this.lights.filter((l) => l.until > now);
+    this.floaters = this.floaters.filter((f) => now - f.t0 < 1100);
+  }
+
+  // ---- bodies ---------------------------------------------------------------------------------
+
+  private push(m: Mat4, c: Vec3, e = 0): void {
+    if (this.nInst >= MAX_INST) return;
+    const o = this.nInst++ * INST_FLOATS;
+    this.inst.set(m, o);
+    this.inst[o + 16] = c[0];
+    this.inst[o + 17] = c[1];
+    this.inst[o + 18] = c[2];
+    this.inst[o + 19] = e;
+  }
+
+  private colorsOf(z: ZView): { skin: Vec3; cloth: Vec3; pants: Vec3; eyes: Vec3 } {
+    let c = this.zcol.get(z.id);
+    if (!c || this.zcol.size > 600) {
+      if (this.zcol.size > 600) this.zcol.clear();
+      const def = ZOMBIES[z.kind];
+      const h = (z.id * 2654435761) >>> 0;
+      const cloth = rgb(def.cloth[h % def.cloth.length]);
+      c = { skin: rgb(def.skin[(h >>> 8) % def.skin.length]), cloth, pants: shade(cloth, 0.55), eyes: rgb(def.eyes) };
+      this.zcol.set(z.id, c);
+    }
+    return c;
+  }
+
+  private drawZombie(z: ZView, now: number): void {
+    const def = ZOMBIES[z.kind];
+    if (!def) return;
+    const s = def.size;
+    const dx = z.x - this.eyeV[0];
+    const dz = z.z - this.eyeV[2];
+    const dist = Math.hypot(dx, dz);
+    if (dist > 260) return;
+    const pal = this.colorsOf(z);
+    let fall = 0;
+    let sink = 0;
+    let dark = 0;
+    if (z.dying) {
+      const t = (now - z.dying) / 1000;
+      fall = Math.min(1, t / 0.45);
+      sink = Math.max(0, t - 1.1) * 0.8 * s;
+      dark = Math.min(1, t * 0.9);
+    }
+    const tint = (c: Vec3): Vec3 => {
+      let o = c;
+      if (z.flash > 0) o = mixc(o, WHITE, z.flash * 0.65);
+      if (dark) o = mixc(o, INK, dark);
+      return o;
+    };
+    const root = rotateY(translate(identity(), z.x, this.game.riseOffset(z) - sink, z.z), -z.yaw);
+    if (fall) rotateX(root, fall * fall * 1.5);
+    const sw = Math.sin(z.phase);
+    const runner = z.kind === 1;
+    const brute = z.kind === 2;
+    const wide = brute ? 1.3 : runner ? 0.85 : 1;
+    // Legs.
+    for (const side of [-1, 1]) {
+      const m = rotateX(translate(clone(root), side * 0.13 * s * wide, 0.95 * s, 0), side * sw * (runner ? 0.8 : 0.5) * (z.dying ? 0 : 1));
+      this.push(at(m, 0, -0.45 * s, 0, 0.17 * s * wide, 0.9 * s, 0.2 * s), tint(pal.pants));
+    }
+    // Torso, swaying as it walks.
+    const bob = Math.abs(Math.cos(z.phase)) * 0.05 * s;
+    const tm = rotateZ(rotateX(translate(clone(root), 0, 0.95 * s + bob, 0), -def.lean - z.attack * 0.15), sw * 0.07);
+    this.push(at(tm, 0, 0.33 * s, 0, 0.46 * s * wide, 0.66 * s, 0.27 * s), tint(pal.cloth));
+    // Head, lolling.
+    const hm = rotateX(rotateZ(translate(clone(tm), 0, 0.66 * s, 0), Math.sin(z.phase * 0.5 + z.id) * 0.18), def.lean * 0.4);
+    this.push(at(hm, 0, 0.15 * s, 0, 0.27 * s, 0.3 * s, 0.27 * s), tint(pal.skin));
+    this.push(at(hm, 0, 0.06 * s, -0.135 * s, 0.13 * s, 0.045 * s, 0.02 * s), tint(INK));
+    // A torn, darker patch on the shirt.
+    this.push(at(tm, 0.08 * s, 0.22 * s, -0.135 * s, 0.18 * s, 0.22 * s, 0.01 * s), tint(shade(pal.cloth, 0.6)));
+    if (!z.dying) {
+      for (const side of [-1, 1]) this.push(at(hm, side * 0.065 * s, 0.18 * s, -0.14 * s, 0.06 * s, 0.035 * s, 0.02 * s), pal.eyes, 1);
+      const eye = apply(hm, 0, 0.18 * s, -0.16 * s);
+      // Bigger with distance so the eyes read through the fog before the bodies do.
+      const glow = 0.07 + dist * 0.009;
+      this.glows.push({ x: eye[0], y: eye[1], z: eye[2], s: glow, c: pal.eyes, a: Math.min(1.6, 0.2 + dist / 45) });
+    }
+    // Arms: reaching forward (runners swing them back), raking when they attack.
+    const reach = runner ? -0.5 : brute ? 0.6 : 1.3;
+    const swing = runner ? 0.9 : 0.12;
+    for (const side of [-1, 1]) {
+      const rake = 2.1 + Math.sin(now / 85 + side) * 0.7;
+      const base = reach + (runner ? -side * sw * swing : Math.sin(z.phase * 0.5 + side) * swing);
+      const a = base + (rake - base) * z.attack;
+      const am = rotateZ(rotateX(translate(clone(tm), side * 0.3 * s * wide, 0.6 * s, 0), a), side * 0.1);
+      this.push(at(am, 0, -0.32 * s, 0, 0.13 * s * (brute ? 1.4 : 1), 0.66 * s, 0.13 * s * (brute ? 1.4 : 1)), tint(side < 0 ? pal.skin : shade(pal.skin, 0.92)));
+    }
+    if (!z.dying || fall < 1) this.frameDecals.push({ x: z.x, z: z.z, size: def.r * 1.7, rot: 0, c: INK, a: 0.35, kind: 0, born: 0 });
+  }
+
+  private drawSurvivor(r: Survivor): void {
+    const alive = (r.flags & PFlag.Alive) !== 0;
+    const coat = rgb(r.color);
+    const root = rotateY(translate(identity(), r.x, r.y, r.z), -r.yaw);
+    if (!alive) translate(rotateX(root, 1.5), 0, 0.15, 0);
+    const legs = rgb("#2a2a33");
+    for (const side of [-1, 1]) {
+      const m = rotateX(translate(clone(root), side * 0.12, 0.92, 0), side * Math.sin(r.phase) * 0.6);
+      this.push(at(m, 0, -0.45, 0, 0.16, 0.9, 0.18), legs);
+    }
+    const tm = translate(clone(root), 0, 0.92, 0);
+    this.push(at(tm, 0, 0.32, 0, 0.46, 0.64, 0.28), shade(coat, 0.75));
+    this.push(at(tm, 0, 0.6, -0.02, 0.5, 0.1, 0.32), coat);
+    const hm = translate(clone(tm), 0, 0.66, 0);
+    this.push(at(hm, 0, 0.14, 0, 0.25, 0.28, 0.25), rgb("#d8b89a"));
+    this.push(at(hm, 0, 0.3, 0, 0.5, 0.04, 0.5), rgb("#2a2420"));
+    this.push(at(hm, 0, 0.38, 0, 0.28, 0.14, 0.28), rgb("#2a2420"));
+    const aim = Math.PI / 2 + (alive ? r.pitch : 0);
+    for (const side of [-1, 1]) {
+      const am = rotateY(rotateX(translate(clone(tm), side * 0.28, 0.56, 0), aim), side * 0.25);
+      this.push(at(am, 0, -0.28, 0, 0.12, 0.56, 0.12), shade(coat, 0.85));
+    }
+    const gm = rotateX(translate(clone(tm), 0.05, 0.5, -0.45), r.pitch);
+    const w = WEAPONS[r.weapon] ?? WEAPONS[0];
+    for (const p of w.model) this.push(at(gm, p.p[0] * 1.2, p.p[1] * 1.2, p.p[2] * 1.2, p.s[0] * 1.2, p.s[1] * 1.2, p.s[2] * 1.2), rgb(p.c), p.e ?? 0);
+    if (r.muzzle > 0) {
+      const mz = apply(gm, w.muzzle[0] * 1.2, w.muzzle[1] * 1.2, w.muzzle[2] * 1.2);
+      this.glows.push({ x: mz[0], y: mz[1], z: mz[2], s: 0.5 * r.muzzle, c: rgb(w.tracer), a: 1 });
+    }
+    this.frameDecals.push({ x: r.x, z: r.z, size: 0.75, rot: 0, c: INK, a: 0.35, kind: 0, born: 0 });
+  }
+
+  private drawRollers(now: number, dt: number): void {
+    const busy = now - this.game.shredAt < 1600;
+    this.roller += dt * (busy ? 18 : 1.2);
+    for (const side of [-1, 1]) {
+      const m = rotateX(translate(identity(), 0, 1.92, side * 0.13), this.roller * side);
+      this.push(at(m, 0, 0, 0, 1.0, 0.16, 0.16), rgb("#8a9aa0"));
+      this.push(at(m, 0, 0, 0, 1.02, 0.05, 0.2), rgb("#c9a45c"));
+    }
+    if (busy && Math.random() < 0.5) this.glows.push({ x: 0, y: 2.1, z: 0, s: 1.2, c: rgb("#b8ff9a"), a: 0.4 });
+  }
+
+  private updateGun(now: number, dt: number): void {
+    const game = this.game;
+    const g = game.gun;
+    const me = game.me;
+    // Sway lags behind the view.
+    const dyaw = me.yaw - this.sway.yaw;
+    const dpitch = me.pitch - this.sway.pitch;
+    this.sway.yaw = me.yaw;
+    this.sway.pitch = me.pitch;
+    this.sway.x += (Math.max(-0.06, Math.min(0.06, -dyaw * 0.6)) - this.sway.x) * Math.min(1, dt * 10);
+    this.sway.y += (Math.max(-0.06, Math.min(0.06, -dpitch * 0.6)) - this.sway.y) * Math.min(1, dt * 10);
+    const swapping = g.swapEnd > now ? (g.swapEnd - now) / 380 : 0;
+    this.swap += (swapping - this.swap) * Math.min(1, dt * 20);
+    let reload = 0;
+    if (g.reloadEnd > now) {
+      const k = (now - g.reloadStart) / (g.reloadEnd - g.reloadStart);
+      reload = Math.sin(Math.min(1, Math.max(0, k)) * Math.PI);
+    }
+    const bobK = Math.min(1, me.speed / 6);
+    const bx = Math.cos(me.bob) * 0.018 * bobK;
+    const by = Math.abs(Math.sin(me.bob)) * 0.022 * bobK;
+    const kick = g.kick;
+    const m = translate(clone(this.camM), 0.16 + bx + this.sway.x, -0.16 - by + this.sway.y - reload * 0.06 - this.swap * 0.2, -0.38 + kick * 0.04);
+    rotateX(m, kick * 0.12 - reload * 0.8);
+    rotateZ(m, reload * 0.5);
+    rotateY(m, 0.05);
+    // Held small and close, like a painting of a gun rather than a wall.
+    scale(m, 0.55, 0.55, 0.55);
+    this.gunM = m;
+  }
+
+  private drawGun(): void {
+    const game = this.game;
+    const w = game.weapon;
+    const m = this.gunM;
+    for (const p of w.model) this.push(at(m, p.p[0], p.p[1], p.p[2], p.s[0], p.s[1], p.s[2]), rgb(p.c), p.e ?? 0);
+    // Hands in fingerless gloves of your colour.
+    const coat = rgb(game.color);
+    this.push(at(m, 0, -0.085, 0.07, 0.075, 0.08, 0.09), rgb("#d8b89a"));
+    this.push(at(m, 0, -0.1, 0.12, 0.08, 0.05, 0.05), shade(coat, 0.8));
+    const front = Math.min(-0.16, w.muzzle[2] * 0.5);
+    this.push(at(m, -0.01, -0.065, front, 0.08, 0.07, 0.08), rgb("#d8b89a"));
+    if (game.gun.flash > 0 && w.fire !== Kind.Flame) {
+      const mz = this.muzzle();
+      const big = w.id === 2 || w.id === 5 || w.id === 8 ? 1.6 : 1;
+      this.glows.push({ x: mz[0], y: mz[1], z: mz[2], s: 0.16 * big * (0.6 + game.gun.flash), c: rgb(w.tracer), a: game.gun.flash });
+      if (game.gun.flash > 0.85) this.light(mz[0], mz[1], mz[2], w.tracer, 7, 50);
+    }
+  }
+
+  // ---- the 2D overlay ---------------------------------------------------------------------------
+
+  private project(x: number, y: number, z: number): [number, number] | null {
+    const p = apply(this.vp, x, y, z);
+    if (p[3] <= 0.05) return null;
+    const w = this.overlay.width;
+    const h = this.overlay.height;
+    return [((p[0] / p[3]) * 0.5 + 0.5) * w, (1 - ((p[1] / p[3]) * 0.5 + 0.5)) * h];
+  }
+
+  private drawOverlay(now: number): void {
+    const c = this.o2d;
+    const game = this.game;
+    const W = this.overlay.width;
+    const H = this.overlay.height;
+    const k = this.dpr;
+    c.clearRect(0, 0, W, H);
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+
+    // Teammates: names and health, through the fog.
+    for (const r of game.survivors.values()) {
+      if (!game.net.peers.has(r.id)) continue;
+      const alive = (r.flags & PFlag.Alive) !== 0;
+      const p = this.project(r.x, r.y + (alive ? 2.25 : 0.8), r.z);
+      if (!p) continue;
+      const d = Math.hypot(r.x - this.eyeV[0], r.z - this.eyeV[2]);
+      c.globalAlpha = Math.max(0.55, 1 - d / 120);
+      c.font = `600 ${12 * k}px ui-rounded, system-ui, sans-serif`;
+      c.fillStyle = "rgba(20,14,24,0.6)";
+      const label = alive ? r.name : `✚ ${r.name} is down`;
+      const tw = c.measureText(label).width + 10 * k;
+      c.fillRect(p[0] - tw / 2, p[1] - 9 * k, tw, 16 * k);
+      c.fillStyle = alive ? r.color : "#ff8a8a";
+      c.fillText(label, p[0], p[1]);
+      if (alive) {
+        const bw = 44 * k;
+        c.fillStyle = "rgba(20,14,24,0.7)";
+        c.fillRect(p[0] - bw / 2, p[1] + 9 * k, bw, 3 * k);
+        c.fillStyle = r.hp / r.maxHp > 0.35 ? "#cfe8a0" : "#ff7070";
+        c.fillRect(p[0] - bw / 2, p[1] + 9 * k, (bw * Math.max(0, r.hp)) / Math.max(1, r.maxHp), 3 * k);
+      }
+      c.globalAlpha = 1;
+    }
+
+    // Damage numbers and cash.
+    for (const f of this.floaters) {
+      const t = (now - f.t0) / 1000;
+      const p = this.project(f.x, f.y + t * (f.big ? 1.2 : 0.8), f.z);
+      if (!p) continue;
+      c.globalAlpha = Math.max(0, 1 - t / 1.1);
+      c.font = `${f.big ? 800 : 700} ${(f.big ? 18 : 13) * k}px ui-rounded, system-ui, sans-serif`;
+      c.lineWidth = 3 * k;
+      c.strokeStyle = "rgba(20,10,24,0.8)";
+      c.strokeText(f.text, p[0], p[1]);
+      c.fillStyle = f.color;
+      c.fillText(f.text, p[0], p[1]);
+    }
+    c.globalAlpha = 1;
+
+    const cx = W / 2;
+    const cy = H / 2;
+    if (game.me.alive && !game.shopOpen) {
+      // Crosshair opens with spread and recoil.
+      const w = game.weapon;
+      const gap = (5 + w.spread * 260 * (game.me.speed > 1 ? 1.6 : 1) + game.gun.kick * 7) * k;
+      c.strokeStyle = "rgba(250,240,225,0.9)";
+      c.lineWidth = 1.6 * k;
+      c.beginPath();
+      if (w.fire === Kind.Flame || w.pellets > 1) {
+        c.arc(cx, cy, gap + 4 * k, 0, Math.PI * 2);
+      } else {
+        const l = 7 * k;
+        c.moveTo(cx - gap - l, cy); c.lineTo(cx - gap, cy);
+        c.moveTo(cx + gap, cy); c.lineTo(cx + gap + l, cy);
+        c.moveTo(cx, cy - gap - l); c.lineTo(cx, cy - gap);
+        c.moveTo(cx, cy + gap); c.lineTo(cx, cy + gap + l);
+      }
+      c.stroke();
+      c.fillStyle = "rgba(250,240,225,0.9)";
+      c.fillRect(cx - k, cy - k, 2 * k, 2 * k);
+      // Hit marker.
+      const hm = game.hitMark;
+      const age = now - hm.t;
+      if (age < (hm.kill ? 320 : 160)) {
+        const s = (hm.kill ? 11 : 7) * k;
+        const g2 = 4 * k;
+        c.strokeStyle = hm.kill ? "#ff5a4a" : hm.head ? "#ffd36b" : "#fff";
+        c.lineWidth = (hm.kill ? 3 : 2) * k;
+        c.beginPath();
+        for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+          c.moveTo(cx + sx * g2, cy + sy * g2);
+          c.lineTo(cx + sx * (g2 + s), cy + sy * (g2 + s));
+        }
+        c.stroke();
+      }
+      // Reload ring.
+      const gun = game.gun;
+      if (gun.reloadEnd > now) {
+        const kk = (now - gun.reloadStart) / (gun.reloadEnd - gun.reloadStart);
+        c.strokeStyle = "rgba(250,240,225,0.8)";
+        c.lineWidth = 2.5 * k;
+        c.beginPath();
+        c.arc(cx, cy, 22 * k, -Math.PI / 2, -Math.PI / 2 + kk * Math.PI * 2);
+        c.stroke();
+      }
+    }
+
+    this.drawRadar();
+  }
+
+  private drawRadar(): void {
+    const c = this.o2d;
+    const game = this.game;
+    const k = this.dpr;
+    const R = 64 * k;
+    const cx = this.overlay.width - R - 18 * k;
+    const cy = this.overlay.height - R - 150 * k;
+    const range = 70;
+    const me = game.me;
+    const rx = Math.cos(me.yaw);
+    const rz = Math.sin(me.yaw);
+    const fx = Math.sin(me.yaw);
+    const fz = -Math.cos(me.yaw);
+    const toR = (x: number, z: number): [number, number, number] => {
+      const dx = x - me.x;
+      const dz = z - me.z;
+      const lx = dx * rx + dz * rz;
+      const lf = dx * fx + dz * fz;
+      const d = Math.hypot(lx, lf);
+      const s = (Math.min(d, range) / range) * R;
+      return [cx + (lx / (d || 1)) * s, cy - (lf / (d || 1)) * s, d];
+    };
+    c.fillStyle = "rgba(18,12,24,0.55)";
+    c.strokeStyle = "rgba(240,225,210,0.25)";
+    c.lineWidth = 1 * k;
+    c.beginPath();
+    c.arc(cx, cy, R, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    c.beginPath();
+    c.arc(cx, cy, R * (BOUND_R / range), 0, Math.PI * 2);
+    c.setLineDash([3 * k, 4 * k]);
+    c.stroke();
+    c.setLineDash([]);
+    // The camp.
+    const [sx, sy] = toR(0, 0);
+    c.fillStyle = "#b8ff9a";
+    c.fillRect(sx - 3 * k, sy - 3 * k, 6 * k, 6 * k);
+    for (const z of game.zviews.values()) {
+      if (z.dying) continue;
+      const [x, y, d] = toR(z.x, z.z);
+      c.fillStyle = z.kind === 2 ? "#ff3b3b" : z.kind === 1 ? "#7ef0ff" : "#ff9248";
+      c.globalAlpha = d > range ? 0.5 : 0.95;
+      const s = (z.kind === 2 ? 3.5 : 2.2) * k;
+      c.beginPath();
+      c.arc(x, y, s, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.globalAlpha = 1;
+    for (const r of game.survivors.values()) {
+      if (!game.net.peers.has(r.id)) continue;
+      const [x, y] = toR(r.x, r.z);
+      c.fillStyle = r.color;
+      c.beginPath();
+      c.arc(x, y, 3 * k, 0, Math.PI * 2);
+      c.fill();
+    }
+    // You, facing up.
+    c.fillStyle = "#f6ecd8";
+    c.beginPath();
+    c.moveTo(cx, cy - 6 * k);
+    c.lineTo(cx - 4 * k, cy + 4 * k);
+    c.lineTo(cx + 4 * k, cy + 4 * k);
+    c.closePath();
+    c.fill();
+  }
+}
+
+function norm(v: Vec3): Vec3 {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+
+function dist2(a: { x: number; y: number; z: number }, b: Vec3): number {
+  return (a.x - b[0]) ** 2 + (a.y - b[1]) ** 2 + (a.z - b[2]) ** 2;
+}
