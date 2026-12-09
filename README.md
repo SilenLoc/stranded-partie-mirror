@@ -6,6 +6,7 @@ A tiny shell for real-time browser games with friends.
 - **A dashboard** where players pick a game, see the live rooms and join one.
 - **Arcana**, the first game: a top-down arena where mages duel with spells and level up.
 - **Arcana 3D**: the same game drawn in 3D with WebGL2, with rooms of its own.
+- **Idea Board**: everyone pins short ideas to one big shared board in 3D, and anyone can copy them out.
 
 The web client is TypeScript with no runtime dependencies. It is bundled into one `index.html`, one JS file and one CSS file, and the server hosts them.
 
@@ -113,7 +114,7 @@ export const myGame: GameModule = {
 
 Persist only events that still matter to someone who joins later: outcomes such as kills, scores, level-ups and chat. Do not persist positions, inputs, casts or hits. They are stale within milliseconds, and the next live update replaces them. Persisting them would fill the history and make every join replay noise.
 
-Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio. Arcana 3D reuses all of Arcana's logic, networking, sound and HUD and only swaps the renderer (see below).
+Each game picks its own engine. Arcana uses a hand-written Canvas 2D renderer and synthesises its sounds with WebAudio. Arcana 3D reuses all of Arcana's logic, networking, sound and HUD and only swaps the renderer (see below). Idea Board uses CSS 3D transforms on plain DOM elements.
 
 ## Arcana
 
@@ -137,6 +138,14 @@ The 3D view is plain WebGL2 with no libraries (`gl.ts` has the matrix, shader an
 - Pillars, walls and wizards are flat-shaded low-poly meshes. The floor tiles and the runes are drawn procedurally in a shader. Shadows from the static scenery are baked once into a floor texture.
 - Up to 24 point lights (spells, staffs, the altar crystal, braziers, explosions) light the floor and the meshes. Wizards standing behind scenery show through it as silhouettes.
 - Particles and spells are additive instanced sprites. Names, damage numbers and the HUD are drawn on a 2D canvas on top.
+
+## Idea Board
+
+- **Play:** type an idea (up to 280 characters) and press Enter to pin it. Pick a paper colour with the swatches. Everyone in the room sees new notes fly onto the board, and sees who is writing.
+- **Look around:** drag to turn the board, shift-drag (or right-drag) to move, scroll or pinch to zoom. Arrow keys turn, `+`/`-` zoom, `F` frames the whole board. A note's **zoom** button brings it close.
+- **Copy:** the board is real DOM text under CSS 3D transforms, not a canvas, so you can select text on any note and copy it. Each note has a **copy** button, and **Copy all** puts every idea on the clipboard as a plain-text list with authors.
+- **History:** ideas and removals are persisted events, so the board is rebuilt for anyone who joins later. Only an idea's author can remove it. The "is writing…" hints are live-only.
+- **Debugging:** add `?debug` to the URL to expose the board as `window.ideas`.
 
 ## Deployment
 
