@@ -52,9 +52,11 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, 
   return el;
 }
 
-function swap(...nodes: Node[]): void {
+/** Replace the page. `view` picks the stylesheet half: the wabi-sabi shell or a game's own look. */
+function swap(view: "shell" | "game", ...nodes: Node[]): void {
   cleanup?.();
   cleanup = null;
+  document.body.dataset.view = view;
   app.replaceChildren(...nodes);
 }
 
@@ -66,8 +68,21 @@ function toast(text: string): void {
 }
 
 function brand(): HTMLElement {
-  return h("div", { class: "brand" }, h("span", { class: "brand-mark" }, "◆"), "partie");
+  return h("div", { class: "brand" }, "partie");
 }
+
+/** Login and name screens: a quiet card set off-centre. */
+function gate(form: HTMLElement): HTMLElement {
+  return h("main", { class: "shell gate-page" }, form);
+}
+
+// Card art: a tea-stained field crossed by a gold kintsugi seam, with one fine branch off it.
+const GAME_ART = `<svg viewBox="0 0 400 140" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+  <g class="seam" fill="none" stroke="var(--gold)" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M-4 97 L52 91 L83 99 L131 92 L170 104 L214 96 L251 101 L297 89 L338 95 L404 86" stroke-width="1.6"/>
+    <path d="M170 104 L184 118 L179 131 L192 146" stroke-width="1"/>
+  </g>
+</svg>`;
 
 // ---- entry code -----------------------------------------------------------
 
@@ -105,7 +120,7 @@ function loginView(): void {
     button,
     err,
   );
-  swap(h("main", { class: "center" }, form));
+  swap("shell", gate(form));
   input.focus();
 }
 
@@ -132,7 +147,7 @@ function nameView(): void {
     input,
     h("button", { type: "submit" }, "Continue"),
   );
-  swap(h("main", { class: "center" }, form));
+  swap("shell", gate(form));
   input.focus();
   input.select();
 }
@@ -228,6 +243,12 @@ function dashboard(): void {
     );
   };
 
+  const art = () => {
+    const el = h("div", { class: "game-art" });
+    el.innerHTML = GAME_ART;
+    return el;
+  };
+
   const cards = GAMES.map((game) => {
     const list = h("ul", { class: "rooms" });
     lists.set(game.id, list);
@@ -235,8 +256,8 @@ function dashboard(): void {
     const busiest = () => [...rooms.values()].filter((r) => r.game === game.id && r.players < (r.max ?? game.maxPlayers)).sort((a, b) => b.players - a.players)[0];
     return h(
       "article",
-      { class: "card game-card", style: `--accent:${game.accent}` },
-      h("div", { class: "game-art" }, h("span", {}, "✦"), h("span", {}, "❄"), h("span", {}, "☄")),
+      { class: "card game-card" },
+      art(),
       h("h2", {}, game.title),
       h("p", { class: "tagline" }, game.tagline),
       h("p", { class: "muted" }, game.description),
@@ -267,9 +288,10 @@ function dashboard(): void {
 
   const nameBtn = h("button", { class: "link", onclick: () => nameView() }, "change");
   swap(
+    "shell",
     h(
       "div",
-      { class: "dash" },
+      { class: "shell dash" },
       h("header", {}, brand(), h("div", { class: "who" }, h("span", {}, "Playing as "), h("b", {}, name!), " ", nameBtn), status),
       h("main", { class: "games" }, h("h1", {}, "Choose a game"), h("div", { class: "grid" }, ...cards)),
       h("footer", { class: "muted" }, "partie · a tiny real-time game shell"),
@@ -313,7 +335,7 @@ function dashboard(): void {
 function play(game: GameModule, room: string): void {
   const n = ensureNet();
   const root = h("div", { class: "game-root" });
-  swap(root);
+  swap("game", root);
   const dispose = game.mount({
     net: n,
     root,

@@ -20,7 +20,7 @@ export interface GameModule {
   description: string;
   /** Room capacity applied when a room is created. */
   maxPlayers: number;
-  /** CSS colour used for the game's card. */
+  /** The game's signature CSS colour. The wabi-sabi dashboard keeps to its own muted palette and does not use it. */
   accent: string;
   controls: [string, string][];
   /** Start the game. It must subscribe to `ctx.net` before returning (the shell joins right after). Returns a cleanup function. */
