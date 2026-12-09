@@ -11,6 +11,9 @@
 //! * `GET /up`: health check, always `200 OK`, no auth.
 //! * `POST /api/login` with `{"code": "..."}`: returns `{"token": "..."}`.
 //! * `GET /api/session` with `Authorization: Bearer <token>`: `204` or `401`.
+//! * `POST /api/admin` with `Authorization: Bearer <token>` and `{"code": "..."}`
+//!   (the admin code): returns `{"token": "..."}`, an admin token for the
+//!   `admin` WebSocket message. `404` when no admin code is configured.
 //! * `GET /ws?token=<token>`: the relay WebSocket (see `partie-protocol`).
 //! * Anything else: static files of the client bundle, falling back to `index.html`.
 
@@ -43,6 +46,9 @@ use crate::hub::Hub;
 pub struct Config {
     /// Shared code players type to get in.
     pub entry_code: String,
+    /// Separate code that unlocks admin mode (deleting any room). `None`
+    /// disables admin mode.
+    pub admin_code: Option<String>,
     /// Directory holding the built client (`index.html` and `assets/`).
     pub static_dir: PathBuf,
     /// Most persisted events replayed to a joining client.
@@ -58,6 +64,7 @@ pub struct Config {
 /// use partie_relay::{Config, Relay};
 /// let relay = Relay::new(&Config {
 ///     entry_code: "letmein".into(),
+///     admin_code: None,
 ///     static_dir: "client/dist".into(),
 ///     history_limit: 5000,
 /// }, storage);
@@ -87,7 +94,7 @@ impl Relay {
         Self {
             state: AppState {
                 hub: Arc::new(Hub::new(storage, config.history_limit)),
-                auth: Arc::new(Auth::new(&config.entry_code)),
+                auth: Arc::new(Auth::new(&config.entry_code, config.admin_code.as_deref())),
                 shutdown: rx,
             },
             static_dir: config.static_dir.clone(),
@@ -103,6 +110,7 @@ impl Relay {
             .route("/up", get(|| async { "ok" }))
             .route("/api/login", post(login))
             .route("/api/session", get(session))
+            .route("/api/admin", post(admin_login))
             .route("/ws", get(ws))
             .fallback_service(files)
             .layer(middleware::from_fn(cache_headers))
@@ -173,17 +181,48 @@ async fn login(
     axum::Json(serde_json::json!({ "token": state.auth.token() })).into_response()
 }
 
-async fn session(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
-    let token = headers
+fn bearer(headers: &HeaderMap) -> &str {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    if state.auth.check_token(token) {
+        .unwrap_or_default()
+}
+
+async fn session(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
+    if state.auth.check_token(bearer(&headers)) {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::UNAUTHORIZED
     }
+}
+
+/// Exchange the admin code for an admin token. Needs a valid session and
+/// shares the entry code's guessing limit.
+async fn admin_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::Json<LoginBody>,
+) -> Response {
+    if !state.auth.check_token(bearer(&headers)) {
+        return (StatusCode::UNAUTHORIZED, "enter the entry code first").into_response();
+    }
+    if !state.auth.admin_enabled() {
+        return (StatusCode::NOT_FOUND, "admin mode is not enabled").into_response();
+    }
+    let client = client_key(&headers);
+    if !state.auth.allowed(&client) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        )
+            .into_response();
+    }
+    let Some(token) = state.auth.admin_login(&body.code) else {
+        state.auth.record_failure(&client);
+        return (StatusCode::FORBIDDEN, "wrong admin code").into_response();
+    };
+    axum::Json(serde_json::json!({ "token": token })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -206,7 +245,7 @@ async fn ws(
     };
     upgrade
         .max_message_size(partie_protocol::MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| conn::run(socket, state.hub, state.shutdown))
+        .on_upgrade(move |socket| conn::run(socket, state.hub, state.auth, state.shutdown))
 }
 
 /// Bundled assets carry a content hash in their name and are cached forever;

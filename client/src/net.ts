@@ -66,8 +66,10 @@ type Events = {
   host: number;
   set: { k: string; v: unknown; from: number };
   room: RoomSummary;
-  /** A room was deleted by its creator (you are no longer in it). */
+  /** A room was deleted by its creator or an admin (you are no longer in it). */
   deleted: { game: string; room: string };
+  /** Admin mode turned on or off. Off right after `setAdmin(token)` means the token is not valid. */
+  admin: boolean;
   error: { code: string; msg: string };
 };
 
@@ -89,6 +91,8 @@ export class Partie {
   rtt = 0;
   /** Newest persisted sequence seen in the current room. */
   lastSeq = 0;
+  /** Admin mode: this connection may delete any room. */
+  admin = false;
 
   private ws: WebSocket | null = null;
   private handlers = new Map<keyof Events, Set<Handler<never>>>();
@@ -102,6 +106,7 @@ export class Partie {
   private pendingRooms: ((r: RoomSummary[]) => void)[] = [];
   private lobbyOn = false;
   private closed = false;
+  private adminToken: string | null = null;
 
   constructor(
     private token: string,
@@ -191,6 +196,7 @@ export class Partie {
             this.pingTimer = window.setInterval(() => this.ping(), 2000);
           }
         }, 120);
+        if (this.adminToken) this.raw({ t: "admin", token: this.adminToken });
         if (this.lobbyOn) this.raw({ t: "lobby", on: true });
         if (this.room) {
           // Reconnected: rejoin and only replay what we missed.
@@ -258,6 +264,12 @@ export class Partie {
           this.peers.clear();
         }
         this.emit("deleted", { game: msg.game, room: msg.room });
+        break;
+      case "admin":
+        // A late answer to a token that was since dropped changes nothing.
+        if (!this.adminToken && msg.on) break;
+        this.admin = msg.on;
+        this.emit("admin", msg.on);
         break;
       case "error":
         if (this.pendingJoin && ["room_full", "bad_room", "no_hello", "storage"].includes(msg.code)) {
@@ -342,7 +354,17 @@ export class Partie {
     });
   }
 
-  /** Delete a room you created, with its history and state. Players inside are sent out. */
+  /** Enter admin mode with an admin token (from `POST /api/admin`), or leave it with `null`. Kept across reconnects. */
+  setAdmin(token: string | null): void {
+    this.adminToken = token;
+    this.raw({ t: "admin", token });
+    if (!token && this.admin) {
+      this.admin = false;
+      this.emit("admin", false);
+    }
+  }
+
+  /** Delete a room you created (or any room in admin mode), with its history and state. Players inside are sent out. */
   deleteRoom(game: string, room: string): void {
     this.raw({ t: "delete", game, room });
   }

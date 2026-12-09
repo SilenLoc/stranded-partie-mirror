@@ -107,7 +107,7 @@ enum Cmd {
     DeleteRoom {
         game: String,
         name: String,
-        creator: String,
+        creator: Option<String>,
         reply: Reply<DeleteOutcome>,
     },
     Append {
@@ -225,7 +225,8 @@ impl Storage {
     }
 
     /// Delete a room with its history and state, if `creator` created it.
-    /// Writes queued for the room afterwards are ignored.
+    /// `None` deletes it whoever created it (admin). Writes queued for the
+    /// room afterwards are ignored.
     ///
     /// # Errors
     ///
@@ -234,10 +235,10 @@ impl Storage {
         &self,
         game: &GameId,
         name: &RoomName,
-        creator: &str,
+        creator: Option<&str>,
     ) -> Result<DeleteOutcome, StorageError> {
         let (game, name) = (game.as_str().to_owned(), name.as_str().to_owned());
-        let creator = creator.to_owned();
+        let creator = creator.map(str::to_owned);
         self.request(|reply| Cmd::DeleteRoom {
             game,
             name,
@@ -426,7 +427,8 @@ fn apply_batch(
                 reply,
             } => {
                 flush_touched(&tx, &mut touched, options)?;
-                let _ = reply.send(delete_room(&tx, &game, &name, &creator).map_err(Into::into));
+                let _ = reply
+                    .send(delete_room(&tx, &game, &name, creator.as_deref()).map_err(Into::into));
             }
             Cmd::History {
                 room,
@@ -515,7 +517,7 @@ fn delete_room(
     conn: &Connection,
     game: &str,
     name: &str,
-    creator: &str,
+    creator: Option<&str>,
 ) -> Result<DeleteOutcome, rusqlite::Error> {
     let row: Option<(i64, Option<String>)> = conn
         .prepare_cached("SELECT id, creator FROM rooms WHERE game = ?1 AND name = ?2")?
@@ -524,7 +526,7 @@ fn delete_room(
     let Some((id, owner)) = row else {
         return Ok(DeleteOutcome::Missing);
     };
-    if owner.as_deref() != Some(creator) {
+    if creator.is_some_and(|c| owner.as_deref() != Some(c)) {
         return Ok(DeleteOutcome::NotCreator);
     }
     conn.prepare_cached("DELETE FROM events WHERE room_id = ?1")?
@@ -673,15 +675,21 @@ mod tests {
         storage.set_state(rec.id, "k".into(), Some("1".into()));
 
         assert_eq!(
-            storage.delete_room(&game, &room, "bo").await.unwrap(),
+            storage.delete_room(&game, &room, Some("bo")).await.unwrap(),
             DeleteOutcome::NotCreator
         );
         assert_eq!(
-            storage.delete_room(&game, &room, "ada").await.unwrap(),
+            storage
+                .delete_room(&game, &room, Some("ada"))
+                .await
+                .unwrap(),
             DeleteOutcome::Deleted(rec.id)
         );
         assert_eq!(
-            storage.delete_room(&game, &room, "ada").await.unwrap(),
+            storage
+                .delete_room(&game, &room, Some("ada"))
+                .await
+                .unwrap(),
             DeleteOutcome::Missing
         );
         // Writes still in flight for the deleted room are dropped, not fatal.
@@ -693,6 +701,12 @@ mod tests {
         assert_ne!(fresh.id, rec.id);
         assert_eq!((fresh.last_seq, fresh.state.len()), (0, 0));
         assert_eq!(fresh.creator.as_deref(), Some("bo"));
+
+        // Without a creator to match (admin), any room can be deleted.
+        assert_eq!(
+            storage.delete_room(&game, &room, None).await.unwrap(),
+            DeleteOutcome::Deleted(fresh.id)
+        );
         writer.shutdown();
     }
 

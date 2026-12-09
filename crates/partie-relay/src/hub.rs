@@ -302,17 +302,17 @@ impl Hub {
         self.notify_lobby(room, &summary);
     }
 
-    /// Delete a room if `uid` created it: its history and state go, its
-    /// members are sent out and the lobby is told. `by` (the requester) is
-    /// skipped; the caller answers it.
+    /// Delete a room if `creator` created it (`None`: whoever did, for
+    /// admins): its history and state go, its members are sent out and the
+    /// lobby is told. `by` (the requester) is skipped; the caller answers it.
     pub(crate) async fn delete(
         &self,
         game: &GameId,
         name: &RoomName,
         by: PeerId,
-        uid: &str,
+        creator: Option<&str>,
     ) -> Result<(), Refusal> {
-        let id = match self.storage.delete_room(game, name, uid).await {
+        let id = match self.storage.delete_room(game, name, creator).await {
             Ok(DeleteOutcome::Deleted(id)) => id,
             Ok(DeleteOutcome::Missing) => {
                 return Err(("no_room", format!("{name} does not exist")));

@@ -38,6 +38,7 @@ if (!uid) {
 }
 let token = store.get("token");
 let name = store.get("name");
+let adminToken = store.get("admin");
 let net: Partie | null = null;
 let cleanup: (() => void) | null = null;
 
@@ -169,6 +170,14 @@ function ensureNet(): Partie {
     }
   });
   net.on("error", (e) => toast(e.msg));
+  net.on("admin", (on) => {
+    // Refused while we still hold a token: the admin code was changed.
+    if (on || !adminToken) return;
+    adminToken = null;
+    store.set("admin", null);
+    toast("The admin code changed. Unlock admin mode again with the new one.");
+  });
+  net.setAdmin(adminToken);
   net.connect();
   return net;
 }
@@ -193,6 +202,32 @@ function ago(ms: number): string {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
   return `${Math.floor(s / 86400)} d ago`;
+}
+
+/** Swap the admin code for an admin token and turn admin mode on. Returns an error to show, or null. */
+async function unlockAdmin(n: Partie, code: string): Promise<string | null> {
+  try {
+    const res = await fetch("/api/admin", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ code }),
+    });
+    if (res.status === 404) return "Admin mode is not enabled on this server.";
+    if (res.status === 429) return "Too many attempts. Wait a few minutes.";
+    if (!res.ok) return "That admin code is not right.";
+    adminToken = (await res.json()).token as string;
+    store.set("admin", adminToken);
+    n.setAdmin(adminToken);
+    return null;
+  } catch {
+    return "Could not reach the server.";
+  }
+}
+
+function lockAdmin(n: Partie): void {
+  adminToken = null;
+  store.set("admin", null);
+  n.setAdmin(null);
 }
 
 function dashboard(): void {
@@ -224,15 +259,16 @@ function dashboard(): void {
               h("span", { class: "room-name" }, r.room),
               h("span", { class: "room-meta" }, r.players ? `${r.players}/${max} playing` : `quiet · ${ago(r.last_active)}`),
               h("a", { class: full ? "btn small disabled" : "btn small", href: full ? undefined : `#/play/${game.id}/${encodeURIComponent(r.room)}` }, full ? "Full" : "Join"),
-              r.mine &&
+              (r.mine || n.admin) &&
                 h(
                   "button",
                   {
                     class: "small danger",
-                    title: "Delete this room",
+                    title: r.mine ? "Delete this room" : "Delete this room (admin)",
                     onclick: () => {
                       const who = r.players ? ` The ${r.players} player${r.players > 1 ? "s" : ""} in it will be sent out.` : "";
-                      if (confirm(`Delete "${r.room}" and its history?${who}`)) n.deleteRoom(game.id, r.room);
+                      const as = r.mine ? "" : " You did not create it; you are deleting it as admin.";
+                      if (confirm(`Delete "${r.room}" and its history?${who}${as}`)) n.deleteRoom(game.id, r.room);
                     },
                   },
                   "Delete",
@@ -287,14 +323,50 @@ function dashboard(): void {
   });
 
   const nameBtn = h("button", { class: "link", onclick: () => nameView() }, "change");
+  const adminBadge = h("span", { class: "admin-badge", title: "Admin mode: you can delete any room" }, "admin");
+  const adminSlot = h("div", { class: "admin" });
+  let unlocking = false;
+  const renderAdmin = () => {
+    adminBadge.hidden = !n.admin;
+    if (n.admin) {
+      unlocking = false;
+      adminSlot.replaceChildren(h("span", {}, "Admin mode is on. "), h("button", { class: "link", onclick: () => lockAdmin(n) }, "Leave admin mode"));
+    } else if (unlocking) {
+      const input = h("input", { type: "password", placeholder: "Admin code", autocomplete: "off", required: true });
+      const err = h("span", { class: "error" });
+      const submit = h("button", { type: "submit", class: "secondary small" }, "Unlock");
+      adminSlot.replaceChildren(
+        h(
+          "form",
+          {
+            class: "admin-form",
+            onsubmit: async (e: Event) => {
+              e.preventDefault();
+              submit.disabled = true;
+              err.textContent = (await unlockAdmin(n, input.value)) ?? "";
+              submit.disabled = false;
+            },
+          },
+          input,
+          submit,
+          h("button", { type: "button", class: "link", onclick: () => ((unlocking = false), renderAdmin()) }, "cancel"),
+          err,
+        ),
+      );
+      input.focus();
+    } else {
+      adminSlot.replaceChildren(h("button", { class: "link", onclick: () => ((unlocking = true), renderAdmin()) }, "admin"));
+    }
+  };
+  renderAdmin();
   swap(
     "shell",
     h(
       "div",
       { class: "shell dash" },
-      h("header", {}, brand(), h("div", { class: "who" }, h("span", {}, "Playing as "), h("b", {}, name!), " ", nameBtn), status),
+      h("header", {}, brand(), h("div", { class: "who" }, h("span", {}, "Playing as "), h("b", {}, name!), " ", nameBtn, adminBadge), status),
       h("main", { class: "games" }, h("h1", {}, "Choose a game"), h("div", { class: "grid" }, ...cards)),
-      h("footer", { class: "muted" }, "partie · a tiny real-time game shell"),
+      h("footer", { class: "muted" }, h("span", {}, "partie · a tiny real-time game shell"), adminSlot),
     ),
   );
 
@@ -319,6 +391,10 @@ function dashboard(): void {
     n.on("status", (s) => {
       updateStatus();
       if (s === "online") void refresh();
+    }),
+    n.on("admin", () => {
+      renderAdmin();
+      GAMES.forEach(renderRooms);
     }),
   ];
   const timer = setInterval(updateStatus, 1000);
@@ -349,7 +425,7 @@ function play(game: GameModule, room: string): void {
   let left = false;
   const offDeleted = n.on("deleted", (d) => {
     if (d.game !== game.id || d.room !== room) return;
-    toast("This room was deleted by its creator.");
+    toast("This room was deleted.");
     location.hash = "#/";
   });
   cleanup = () => {

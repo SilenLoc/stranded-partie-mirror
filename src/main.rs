@@ -4,6 +4,7 @@
 //! Environment:
 //!
 //! * `ENTRY_CODE` (required): the code players enter to get in.
+//! * `ADMIN_CODE` (optional): a separate code that unlocks deleting any room.
 //! * `PORT` (default `80`), `BIND` (default `0.0.0.0`).
 //! * `STORAGE_DIR` (default `/storage`): holds `partie.sqlite`.
 //! * `STATIC_DIR` (default `client/dist`): the built web client.
@@ -45,11 +46,19 @@ async fn main() -> Result<()> {
     if entry_code.trim().is_empty() {
         bail!("ENTRY_CODE must be set to the code players use to get in");
     }
+    let admin_code = std::env::var("ADMIN_CODE")
+        .ok()
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty());
+    if admin_code.as_deref() == Some(entry_code.trim()) {
+        bail!("ADMIN_CODE must differ from ENTRY_CODE, or every player could delete any room");
+    }
     let port: u16 = env_or("PORT", 80)?;
     let bind: std::net::IpAddr = env_or("BIND", std::net::IpAddr::from([0, 0, 0, 0]))?;
     let storage_dir: PathBuf = env_or("STORAGE_DIR", PathBuf::from("/storage"))?;
     let config = Config {
         entry_code: entry_code.trim().to_owned(),
+        admin_code,
         static_dir: env_or("STATIC_DIR", PathBuf::from("client/dist"))?,
         history_limit: env_or("HISTORY_LIMIT", 5000)?,
     };
@@ -66,7 +75,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    info!(%addr, static_dir = %config.static_dir.display(), "partie listening");
+    info!(%addr, static_dir = %config.static_dir.display(), admin = config.admin_code.is_some(), "partie listening");
 
     let closer = relay.clone();
     partie_relay::serve(listener, &relay, async move {

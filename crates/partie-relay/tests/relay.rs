@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const CODE: &str = "dragon";
+const ADMIN: &str = "hoard";
 
 struct Server {
     addr: SocketAddr,
@@ -39,6 +40,7 @@ impl Server {
         let relay = Relay::new(
             &Config {
                 entry_code: CODE.into(),
+                admin_code: Some(ADMIN.into()),
                 static_dir: dir.to_path_buf(),
                 history_limit: 100,
             },
@@ -71,10 +73,21 @@ impl Server {
     }
 
     async fn http(&self, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        self.http_auth(method, path, body, None).await
+    }
+
+    async fn http_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        bearer: Option<&str>,
+    ) -> (u16, String) {
         let mut stream = TcpStream::connect(self.addr).await.unwrap();
         let body = body.unwrap_or("");
+        let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -421,5 +434,65 @@ async fn only_the_creator_deletes_a_room() {
     a.send(json!({ "t": "delete", "game": "arcana", "room": "doomed" }))
         .await;
     assert_eq!(a.json().await["code"], "not_creator");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn admins_delete_any_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path()).await;
+
+    // The admin code is exchanged for a token only with a session, and the
+    // entry code is not an admin code.
+    let code = |c: &str| json!({ "code": c }).to_string();
+    let admin = |body: String, bearer: Option<String>| {
+        let server = &server;
+        async move {
+            server
+                .http_auth("POST", "/api/admin", Some(&body), bearer.as_deref())
+                .await
+        }
+    };
+    let session = server.token().await;
+    assert_eq!(admin(code(ADMIN), None).await.0, 401);
+    assert_eq!(admin(code(CODE), Some(session.clone())).await.0, 403);
+    let (status, body) = admin(code(ADMIN), Some(session)).await;
+    assert_eq!(status, 200);
+    let token = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut ada = Client::connect(&server, "Ada").await;
+    let mut boss = Client::connect(&server, "Boss").await;
+    ada.join("hers", None).await;
+
+    // A wrong token leaves admin mode off.
+    boss.send(json!({ "t": "admin", "token": "bogus" })).await;
+    assert_eq!(boss.json().await, json!({ "t": "admin", "on": false }));
+    boss.send(json!({ "t": "delete", "game": "arcana", "room": "hers" }))
+        .await;
+    assert_eq!(boss.json().await["code"], "not_creator");
+
+    // With the admin token, any room can be deleted and its members are told.
+    boss.send(json!({ "t": "admin", "token": token })).await;
+    assert_eq!(boss.json().await, json!({ "t": "admin", "on": true }));
+    boss.send(json!({ "t": "delete", "game": "arcana", "room": "hers" }))
+        .await;
+    for client in [&mut boss, &mut ada] {
+        let msg = client.json().await;
+        assert_eq!(
+            (msg["t"].as_str(), msg["room"].as_str()),
+            (Some("deleted"), Some("hers"))
+        );
+    }
+
+    // Leaving admin mode takes the power away again.
+    boss.send(json!({ "t": "admin", "token": null })).await;
+    assert_eq!(boss.json().await, json!({ "t": "admin", "on": false }));
+    ada.join("hers", None).await;
+    boss.send(json!({ "t": "delete", "game": "arcana", "room": "hers" }))
+        .await;
+    assert_eq!(boss.json().await["code"], "not_creator");
     server.stop().await;
 }

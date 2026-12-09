@@ -13,6 +13,7 @@ use partie_protocol::{
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::auth::Auth;
 use crate::hub::{Hub, Member, Refusal, Room, Tx, text};
 
 /// Queued messages per connection before it counts as too slow.
@@ -28,9 +29,17 @@ struct Session {
     kick: Arc<Notify>,
     me: Option<PeerInfo>,
     room: Option<Arc<Room>>,
+    auth: Arc<Auth>,
+    /// Admin mode: may delete any room.
+    admin: bool,
 }
 
-pub(crate) async fn run(socket: WebSocket, hub: Arc<Hub>, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn run(
+    socket: WebSocket,
+    hub: Arc<Hub>,
+    auth: Arc<Auth>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let (mut sink, mut stream) = socket.split();
     let Some(id) = hub.alloc_id() else {
         let _ = sink.send(close(1013, "server full")).await;
@@ -43,6 +52,8 @@ pub(crate) async fn run(socket: WebSocket, hub: Arc<Hub>, mut shutdown: watch::R
         kick: Arc::new(Notify::new()),
         me: None,
         room: None,
+        auth,
+        admin: false,
     };
     debug!(peer = id.0, "connected");
     let welcome = text(&ServerMsg::Welcome {
@@ -168,6 +179,12 @@ impl Session {
                 None
             }
             ClientMsg::Delete { game, room } => Some(self.delete(hub, &game, &room).await),
+            ClientMsg::Admin { token } => {
+                self.admin = token
+                    .as_deref()
+                    .is_some_and(|t| self.auth.check_admin_token(t));
+                Some(text(&ServerMsg::Admin { on: self.admin }))
+            }
         };
         match reply {
             Some(msg) => sink.send(msg).await,
@@ -187,7 +204,8 @@ impl Session {
             (Ok(g), Ok(r)) => (g, r),
             (Err(e), _) | (_, Err(e)) => return error("bad_room", e.to_string()),
         };
-        match hub.delete(&game, &room, self.id, uid).await {
+        let creator = (!self.admin).then_some(uid);
+        match hub.delete(&game, &room, self.id, creator).await {
             Ok(()) => {
                 if self.room.as_ref().is_some_and(|r| r.is(&game, &room)) {
                     self.room = None;

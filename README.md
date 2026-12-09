@@ -40,6 +40,7 @@ ENTRY_CODE=letmein PORT=8080 STORAGE_DIR=./storage cargo run
 | Variable        | Default       | Meaning                                                         |
 | --------------- | ------------- | --------------------------------------------------------------- |
 | `ENTRY_CODE`    | (required)    | The code players type to get in. Changing it logs everyone out. |
+| `ADMIN_CODE`    | (unset)       | Separate code that unlocks admin mode: deleting any room. Unset disables it. Must differ from `ENTRY_CODE`. |
 | `PORT` / `BIND` | `80` / `0.0.0.0` | Listen address.                                              |
 | `STORAGE_DIR`   | `/storage`    | Holds `partie.sqlite` (event history and room state).           |
 | `STATIC_DIR`    | `client/dist` | The built web client (`/app/public` in the image).              |
@@ -49,6 +50,8 @@ ENTRY_CODE=letmein PORT=8080 STORAGE_DIR=./storage cargo run
 ## Auth
 
 There are no accounts. `POST /api/login {"code": …}` checks the entry code and returns a session token, which is a hash of the code, so the browser never stores the code itself. Failed attempts are rate-limited. The token is needed for `/ws`. Players then choose a display name, which is only saved in their browser (`localStorage`). A random per-browser `uid` lets games recognise a returning player.
+
+**Admin mode.** If `ADMIN_CODE` is set, the dashboard footer has an "admin" link. Entering the admin code there calls `POST /api/admin {"code": …}` (with the session token as `Authorization: Bearer …`) and returns an admin token, again a hash, so the code itself is never stored. The browser keeps the token and sends it on the WebSocket with an `admin` message. While admin mode is on, every room in the dashboard has a Delete button. Wrong admin codes count against the same rate limit as wrong entry codes. Changing `ADMIN_CODE` ends every admin session.
 
 ## The relay protocol
 
@@ -60,12 +63,13 @@ Clients use one WebSocket, `/ws?token=…`, with two kinds of frames.
 - `ping` → `pong`: clock sync.
 - `set`: write shared room state.
 - `rooms` and `lobby`: the room list and live lobby updates.
-- `delete`: delete a room with its history and state. Only the room's creator can do this. The creator is the player (by `uid`) whose join created the room. Anyone still inside is sent out.
+- `delete`: delete a room with its history and state. Only the room's creator can do this, or a connection in admin mode. The creator is the player (by `uid`) whose join created the room. Anyone still inside is sent out.
+- `admin`: turn admin mode on with an admin token, or off with `null`.
 
 The server sends:
 - `welcome`, `joined` (peers, host, state, seq) and `synced` (history replay done).
 - `peer_joined`, `peer_left` and `host` (the longest-connected member becomes host when the host leaves).
-- `set`, `rooms`, `room` (room summaries carry `mine` for rooms you created), `deleted` and `error`.
+- `set`, `rooms`, `room` (room summaries carry `mine` for rooms you created), `deleted`, `admin` (`on`: whether admin mode is now active) and `error`.
 
 **Binary frames** carry game events. The client's first byte is the routing:
 

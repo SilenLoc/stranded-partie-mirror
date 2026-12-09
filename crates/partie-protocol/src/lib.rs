@@ -130,12 +130,19 @@ pub enum ClientMsg {
         on: bool,
     },
     /// Delete a room with its history and state. Only the room's creator
-    /// (matched by `uid`) may do this; anyone inside is sent out.
+    /// (matched by `uid`) or an admin may do this; anyone inside is sent out.
     Delete {
         /// Game id.
         game: String,
         /// Room name.
         room: String,
+    },
+    /// Turn admin mode on with an admin token (from `POST /api/admin`), or
+    /// off with `null`. Answered with [`ServerMsg::Admin`].
+    Admin {
+        /// Admin token, or `None` to leave admin mode.
+        #[serde(default)]
+        token: Option<String>,
     },
 }
 
@@ -217,13 +224,20 @@ pub enum ServerMsg {
         /// The room's new summary.
         room: RoomSummary,
     },
-    /// A room was deleted by its creator. Sent to its members (who are no
-    /// longer in it), to lobby subscribers and to whoever deleted it.
+    /// A room was deleted by its creator or an admin. Sent to its members
+    /// (who are no longer in it), to lobby subscribers and to whoever deleted it.
     Deleted {
         /// Game id.
         game: String,
         /// Room name.
         room: String,
+    },
+    /// Answer to [`ClientMsg::Admin`]: whether this connection is now in
+    /// admin mode. `false` after a token was sent means it is not valid
+    /// (wrong, or the admin code changed).
+    Admin {
+        /// Admin mode on.
+        on: bool,
     },
     /// A request failed.
     Error {

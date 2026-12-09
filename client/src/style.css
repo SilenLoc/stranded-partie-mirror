@@ -534,12 +534,56 @@ body:not([data-view="game"])::before {
 }
 
 .dash > footer {
+  display: grid;
+  gap: 10px;
   margin: 72px 0 0 auto;
   width: fit-content;
   padding-right: 9%;
   font-size: 13px;
   letter-spacing: 0.05em;
   animation: fade-in 2.4s 1.1s ease-out both;
+}
+
+.shell .admin button.link {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.admin-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px 14px;
+  max-width: 340px;
+}
+
+.admin-form input {
+  flex: 1 1 140px;
+  font-size: 14px;
+  padding-top: 4px;
+}
+
+.admin-form .error {
+  flex-basis: 100%;
+  min-height: 0;
+  font-size: 13px;
+}
+
+/* A small gold-edged tag beside the name while admin mode is on. */
+.admin-badge {
+  display: inline-block;
+  margin-left: 12px;
+  padding: 0 8px 1px;
+  border: 1px solid color-mix(in srgb, var(--gold) 60%, transparent);
+  border-radius: 1px 3px 2px 3px;
+  color: var(--gold);
+  font-size: 12px;
+  letter-spacing: 0.12em;
+  vertical-align: 1px;
+}
+
+.admin-badge[hidden] {
+  display: none;
 }
 
 /* Toasts sit on the page; in the shell they are a slip of paper. */
