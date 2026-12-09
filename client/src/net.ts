@@ -14,6 +14,8 @@ export interface RoomSummary {
   max: number | null;
   seq: number;
   last_active: number;
+  /** You created this room, so you may delete it. */
+  mine: boolean;
 }
 
 /** A game event delivered by the relay. */
@@ -64,6 +66,8 @@ type Events = {
   host: number;
   set: { k: string; v: unknown; from: number };
   room: RoomSummary;
+  /** A room was deleted by its creator (you are no longer in it). */
+  deleted: { game: string; room: string };
   error: { code: string; msg: string };
 };
 
@@ -246,6 +250,15 @@ export class Partie {
       case "room":
         this.emit("room", msg.room);
         break;
+      case "deleted":
+        if (this.room?.game === msg.game && this.room?.room === msg.room) {
+          this.pendingJoin?.reject(new Error("deleted"));
+          this.pendingJoin = null;
+          this.room = null;
+          this.peers.clear();
+        }
+        this.emit("deleted", { game: msg.game, room: msg.room });
+        break;
       case "error":
         if (this.pendingJoin && ["room_full", "bad_room", "no_hello", "storage"].includes(msg.code)) {
           this.pendingJoin.reject(new Error(msg.msg));
@@ -327,6 +340,11 @@ export class Partie {
       this.pendingRooms.push(resolve);
       this.raw({ t: "rooms", ...(game ? { game } : {}) });
     });
+  }
+
+  /** Delete a room you created, with its history and state. Players inside are sent out. */
+  deleteRoom(game: string, room: string): void {
+    this.raw({ t: "delete", game, room });
   }
 
   lobby(on: boolean): void {

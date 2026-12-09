@@ -72,6 +72,10 @@ pub struct RoomSummary {
     pub seq: u64,
     /// Last time an event was persisted, in Unix milliseconds.
     pub last_active: f64,
+    /// Whether the client receiving this summary created the room (and so
+    /// may delete it).
+    #[serde(default)]
+    pub mine: bool,
 }
 
 /// Control messages from client to relay (JSON text frames, tagged by `t`).
@@ -124,6 +128,14 @@ pub enum ClientMsg {
     Lobby {
         /// `true` to subscribe.
         on: bool,
+    },
+    /// Delete a room with its history and state. Only the room's creator
+    /// (matched by `uid`) may do this; anyone inside is sent out.
+    Delete {
+        /// Game id.
+        game: String,
+        /// Room name.
+        room: String,
     },
 }
 
@@ -204,6 +216,14 @@ pub enum ServerMsg {
     Room {
         /// The room's new summary.
         room: RoomSummary,
+    },
+    /// A room was deleted by its creator. Sent to its members (who are no
+    /// longer in it), to lobby subscribers and to whoever deleted it.
+    Deleted {
+        /// Game id.
+        game: String,
+        /// Room name.
+        room: String,
     },
     /// A request failed.
     Error {

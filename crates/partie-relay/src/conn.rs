@@ -157,20 +157,47 @@ impl Session {
                 None => Some(error("not_in_room", "join a room first")),
             },
             ClientMsg::Rooms { game } => Some(match game.as_deref().map(GameId::new).transpose() {
-                Ok(game) => match hub.rooms(game.as_ref()).await {
+                Ok(game) => match hub.rooms(game.as_ref(), self.uid()).await {
                     Ok(rooms) => text(&ServerMsg::Rooms { rooms }),
                     Err((c, m)) => error(c, m),
                 },
                 Err(e) => error("bad_game", e.to_string()),
             }),
             ClientMsg::Lobby { on } => {
-                hub.lobby(self.id, &self.tx, on);
+                hub.lobby(self.id, &self.tx, self.uid(), on);
                 None
             }
+            ClientMsg::Delete { game, room } => Some(self.delete(hub, &game, &room).await),
         };
         match reply {
             Some(msg) => sink.send(msg).await,
             None => Ok(()),
+        }
+    }
+
+    fn uid(&self) -> Option<&str> {
+        self.me.as_ref().map(|me| me.uid.as_str())
+    }
+
+    async fn delete(&mut self, hub: &Hub, game: &str, room: &str) -> Message {
+        let Some(uid) = self.uid() else {
+            return error("no_hello", "send hello before delete");
+        };
+        let (game, room) = match (GameId::new(game), RoomName::new(room)) {
+            (Ok(g), Ok(r)) => (g, r),
+            (Err(e), _) | (_, Err(e)) => return error("bad_room", e.to_string()),
+        };
+        match hub.delete(&game, &room, self.id, uid).await {
+            Ok(()) => {
+                if self.room.as_ref().is_some_and(|r| r.is(&game, &room)) {
+                    self.room = None;
+                }
+                text(&ServerMsg::Deleted {
+                    game: game.to_string(),
+                    room: room.to_string(),
+                })
+            }
+            Err((code, msg)) => error(code, msg),
         }
     }
 
