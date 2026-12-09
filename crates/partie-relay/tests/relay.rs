@@ -366,3 +366,60 @@ async fn enforces_room_capacity_and_hello() {
     assert_eq!(b.json().await["code"], "room_full");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn only_the_creator_deletes_a_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path()).await;
+    let mut a = Client::connect(&server, "Ada").await;
+    let mut b = Client::connect(&server, "Bo").await;
+    let mut watcher = Client::connect(&server, "Cy").await;
+
+    // Ada creates the room and leaves a persisted event; Bo joins it.
+    a.join("doomed", None).await;
+    a.send_bin(&[4, 1]).await;
+    a.send(json!({ "t": "leave" })).await;
+    assert_eq!(a.json().await["t"], "left");
+    b.join("doomed", None).await;
+
+    // Only the creator sees the room as theirs.
+    for (client, mine) in [(&mut a, true), (&mut b, false)] {
+        client.send(json!({ "t": "rooms", "game": "arcana" })).await;
+        let rooms = client.json().await;
+        assert_eq!(rooms["rooms"][0]["mine"], mine, "{rooms}");
+    }
+
+    // Others may not delete it.
+    b.send(json!({ "t": "delete", "game": "arcana", "room": "doomed" }))
+        .await;
+    assert_eq!(b.json().await["code"], "not_creator");
+
+    // The creator can: members and the lobby are told, the requester gets one answer.
+    watcher.send(json!({ "t": "lobby", "on": true })).await;
+    watcher.send(json!({ "t": "rooms" })).await;
+    assert_eq!(watcher.json().await["t"], "rooms");
+    a.send(json!({ "t": "delete", "game": "arcana", "room": "doomed" }))
+        .await;
+    for client in [&mut a, &mut b, &mut watcher] {
+        let msg = client.json().await;
+        assert_eq!(
+            (msg["t"].as_str(), msg["room"].as_str()),
+            (Some("deleted"), Some("doomed"))
+        );
+    }
+    a.silent().await;
+
+    // Bo was sent out: their events go nowhere and the room is gone from the list.
+    b.send_bin(&[4, 2]).await;
+    b.send(json!({ "t": "rooms" })).await;
+    assert_eq!(b.json().await["rooms"], json!([]));
+
+    // A new room with the same name starts empty and belongs to whoever opens it.
+    let (joined, history, _) = b.join("doomed", None).await;
+    assert_eq!((joined["seq"].as_u64(), history.len()), (Some(0), 0));
+    assert_eq!(watcher.json().await["room"]["mine"], false);
+    a.send(json!({ "t": "delete", "game": "arcana", "room": "doomed" }))
+        .await;
+    assert_eq!(a.json().await["code"], "not_creator");
+    server.stop().await;
+}

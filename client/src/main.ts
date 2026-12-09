@@ -209,6 +209,19 @@ function dashboard(): void {
               h("span", { class: "room-name" }, r.room),
               h("span", { class: "room-meta" }, r.players ? `${r.players}/${max} playing` : `quiet · ${ago(r.last_active)}`),
               h("a", { class: full ? "btn small disabled" : "btn small", href: full ? undefined : `#/play/${game.id}/${encodeURIComponent(r.room)}` }, full ? "Full" : "Join"),
+              r.mine &&
+                h(
+                  "button",
+                  {
+                    class: "small danger",
+                    title: "Delete this room",
+                    onclick: () => {
+                      const who = r.players ? ` The ${r.players} player${r.players > 1 ? "s" : ""} in it will be sent out.` : "";
+                      if (confirm(`Delete "${r.room}" and its history?${who}`)) n.deleteRoom(game.id, r.room);
+                    },
+                  },
+                  "Delete",
+                ),
             );
           })
         : [h("li", { class: "empty" }, "No rooms yet. Start one!")]),
@@ -276,6 +289,11 @@ function dashboard(): void {
       const g = findGame(r.game);
       if (g) renderRooms(g);
     }),
+    n.on("deleted", (d) => {
+      if (!rooms.delete(`${d.game}/${d.room}`)) return;
+      const g = findGame(d.game);
+      if (g) renderRooms(g);
+    }),
     n.on("status", (s) => {
       updateStatus();
       if (s === "online") void refresh();
@@ -307,15 +325,22 @@ function play(game: GameModule, room: string): void {
     },
   });
   let left = false;
+  const offDeleted = n.on("deleted", (d) => {
+    if (d.game !== game.id || d.room !== room) return;
+    toast("This room was deleted by its creator.");
+    location.hash = "#/";
+  });
   cleanup = () => {
     left = true;
+    offDeleted();
     dispose();
     n.leave();
   };
   void whenOnline(n).then(() => {
     if (left) return;
     n.join(game.id, room, game.maxPlayers).catch((err: Error) => {
-      if (left || err.message === "superseded") return;
+      // "deleted" is reported by the `deleted` handler above.
+      if (left || err.message === "superseded" || err.message === "deleted") return;
       toast(err.message);
       location.hash = "#/";
     });

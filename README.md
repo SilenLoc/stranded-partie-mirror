@@ -60,11 +60,12 @@ Clients use one WebSocket, `/ws?token=…`, with two kinds of frames.
 - `ping` → `pong`: clock sync.
 - `set`: write shared room state.
 - `rooms` and `lobby`: the room list and live lobby updates.
+- `delete`: delete a room with its history and state. Only the room's creator can do this. The creator is the player (by `uid`) whose join created the room. Anyone still inside is sent out.
 
 The server sends:
 - `welcome`, `joined` (peers, host, state, seq) and `synced` (history replay done).
 - `peer_joined`, `peer_left` and `host` (the longest-connected member becomes host when the host leaves).
-- `set`, `rooms`, `room` and `error`.
+- `set`, `rooms`, `room` (room summaries carry `mine` for rooms you created), `deleted` and `error`.
 
 **Binary frames** carry game events. The client's first byte is the routing:
 

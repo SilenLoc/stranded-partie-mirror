@@ -12,7 +12,7 @@ use partie_protocol::{
     ClientFrame, GameId, PeerId, PeerInfo, RoomName, RoomSummary, Route, ServerMsg, StateKey,
     StoredEvent, encode_event, encode_live, now_ms,
 };
-use partie_storage::{PendingHistory, RoomId, Storage, StorageError};
+use partie_storage::{DeleteOutcome, PendingHistory, RoomId, Storage, StorageError};
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -47,6 +47,8 @@ pub(crate) struct Room {
     game: GameId,
     name: RoomName,
     db: RoomId,
+    /// `uid` of whoever created the room, if known.
+    creator: Option<String>,
     inner: Mutex<RoomInner>,
 }
 
@@ -60,6 +62,10 @@ struct RoomInner {
 }
 
 impl Room {
+    pub(crate) fn is(&self, game: &GameId, name: &RoomName) -> bool {
+        self.game == *game && self.name == *name
+    }
+
     fn summary(&self, inner: &RoomInner) -> RoomSummary {
         RoomSummary {
             game: self.game.to_string(),
@@ -68,8 +74,14 @@ impl Room {
             max: inner.max,
             seq: inner.next_seq - 1,
             last_active: inner.last_active,
+            mine: false,
         }
     }
+}
+
+/// Whether the player `viewer` created a room whose creator is `creator`.
+fn is_creator(creator: Option<&str>, viewer: Option<&str>) -> bool {
+    creator.is_some() && creator == viewer
 }
 
 /// Everything a connection needs after a successful join.
@@ -83,9 +95,15 @@ pub(crate) struct Joined {
 /// Why a request was refused: `(code, message)`.
 pub(crate) type Refusal = (&'static str, String);
 
+/// A lobby subscriber: its outbox and `uid` (to mark the rooms it created).
+struct Watcher {
+    tx: Tx,
+    uid: Option<String>,
+}
+
 pub(crate) struct Hub {
     rooms: Mutex<HashMap<(GameId, RoomName), Arc<Room>>>,
-    lobby: Mutex<HashMap<PeerId, Tx>>,
+    lobby: Mutex<HashMap<PeerId, Watcher>>,
     ids: Mutex<(u16, HashSet<u16>)>,
     storage: Storage,
     history_limit: u32,
@@ -125,21 +143,35 @@ impl Hub {
         lock(&self.lobby).remove(&id);
     }
 
-    pub(crate) fn lobby(&self, id: PeerId, tx: &Tx, on: bool) {
+    pub(crate) fn lobby(&self, id: PeerId, tx: &Tx, uid: Option<&str>, on: bool) {
         let mut lobby = lock(&self.lobby);
         if on {
-            lobby.insert(id, tx.clone());
+            let watcher = Watcher {
+                tx: tx.clone(),
+                uid: uid.map(str::to_owned),
+            };
+            lobby.insert(id, watcher);
         } else {
             lobby.remove(&id);
         }
     }
 
-    fn notify_lobby(&self, summary: &RoomSummary) {
-        let msg = text(&ServerMsg::Room {
-            room: summary.clone(),
-        });
-        for tx in lock(&self.lobby).values() {
-            let _ = tx.try_send(msg.clone());
+    /// Send a room's new summary to every lobby subscriber, marked `mine`
+    /// for its creator.
+    fn notify_lobby(&self, room: &Room, summary: &RoomSummary) {
+        let (mut mine, mut theirs) = (None, None);
+        for w in lock(&self.lobby).values() {
+            let is_mine = is_creator(room.creator.as_deref(), w.uid.as_deref());
+            let slot = if is_mine { &mut mine } else { &mut theirs };
+            let msg = slot.get_or_insert_with(|| {
+                text(&ServerMsg::Room {
+                    room: RoomSummary {
+                        mine: is_mine,
+                        ..summary.clone()
+                    },
+                })
+            });
+            let _ = w.tx.try_send(msg.clone());
         }
     }
 
@@ -149,6 +181,7 @@ impl Hub {
         game: &GameId,
         name: &RoomName,
         max: Option<u16>,
+        uid: &str,
     ) -> Result<Arc<Room>, StorageError> {
         let key = (game.clone(), name.clone());
         let live = |rooms: &HashMap<_, Arc<Room>>| {
@@ -157,7 +190,7 @@ impl Hub {
         if let Some(room) = live(&lock(&self.rooms)) {
             return Ok(room);
         }
-        let record = self.storage.open_room(game, name).await?;
+        let record = self.storage.open_room(game, name, uid).await?;
         let mut rooms = lock(&self.rooms);
         if let Some(room) = live(&rooms) {
             return Ok(room);
@@ -171,6 +204,7 @@ impl Hub {
             game: game.clone(),
             name: name.clone(),
             db: record.id,
+            creator: record.creator,
             inner: Mutex::new(RoomInner {
                 members: Vec::new(),
                 next_seq: record.last_seq + 1,
@@ -197,7 +231,7 @@ impl Hub {
     ) -> Result<Joined, Refusal> {
         loop {
             let room = self
-                .room(game, name, max)
+                .room(game, name, max, &member.info.uid)
                 .await
                 .map_err(|e| ("storage", format!("could not open room: {e}")))?;
             let mut inner = lock(&room.inner);
@@ -230,7 +264,7 @@ impl Hub {
             };
             let summary = room.summary(&inner);
             drop(inner);
-            self.notify_lobby(&summary);
+            self.notify_lobby(&room, &summary);
             return Ok(Joined {
                 room,
                 welcome,
@@ -265,13 +299,64 @@ impl Hub {
                 debug!(game = %room.game, room = %room.name, "room closed");
             }
         }
-        self.notify_lobby(&summary);
+        self.notify_lobby(room, &summary);
+    }
+
+    /// Delete a room if `uid` created it: its history and state go, its
+    /// members are sent out and the lobby is told. `by` (the requester) is
+    /// skipped; the caller answers it.
+    pub(crate) async fn delete(
+        &self,
+        game: &GameId,
+        name: &RoomName,
+        by: PeerId,
+        uid: &str,
+    ) -> Result<(), Refusal> {
+        let id = match self.storage.delete_room(game, name, uid).await {
+            Ok(DeleteOutcome::Deleted(id)) => id,
+            Ok(DeleteOutcome::Missing) => {
+                return Err(("no_room", format!("{name} does not exist")));
+            }
+            Ok(DeleteOutcome::NotCreator) => {
+                return Err((
+                    "not_creator",
+                    "only the room's creator can delete it".into(),
+                ));
+            }
+            Err(e) => return Err(("storage", format!("could not delete room: {e}"))),
+        };
+        let msg = text(&ServerMsg::Deleted {
+            game: game.to_string(),
+            room: name.to_string(),
+        });
+        let key = (game.clone(), name.clone());
+        let live = {
+            let mut rooms = lock(&self.rooms);
+            let live = rooms.get(&key).is_some_and(|r| r.db == id);
+            live.then(|| rooms.remove(&key)).flatten()
+        };
+        if let Some(room) = live {
+            let mut inner = lock(&room.inner);
+            inner.closed = true;
+            let members = std::mem::take(&mut inner.members);
+            drop(inner);
+            broadcast(&members, &msg, Some(by));
+        }
+        for (peer, w) in lock(&self.lobby).iter() {
+            if *peer != by {
+                let _ = w.tx.try_send(msg.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Fan a client event out to its room, persisting it first if asked.
     pub(crate) fn relay(&self, room: &Room, from: PeerId, frame: ClientFrame<'_>) {
         if frame.persist {
             let mut inner = lock(&room.inner);
+            if inner.closed {
+                return; // deleted under us
+            }
             let event = StoredEvent {
                 seq: inner.next_seq,
                 at: now_ms(),
@@ -317,6 +402,9 @@ impl Hub {
         }
         let raw = RawValue::from_string(raw).map_err(|e| ("bad_value", e.to_string()))?;
         let mut inner = lock(&room.inner);
+        if inner.closed {
+            return Err(("not_in_room", "this room was deleted".into()));
+        }
         let key = key.as_str().to_owned();
         if value.is_null() {
             inner.state.remove(&key);
@@ -341,7 +429,12 @@ impl Hub {
     }
 
     /// Known rooms with live player counts, busiest first.
-    pub(crate) async fn rooms(&self, game: Option<&GameId>) -> Result<Vec<RoomSummary>, Refusal> {
+    /// `viewer` is the asking player's `uid`, to mark the rooms they created.
+    pub(crate) async fn rooms(
+        &self,
+        game: Option<&GameId>,
+        viewer: Option<&str>,
+    ) -> Result<Vec<RoomSummary>, Refusal> {
         let rows = self
             .storage
             .list_rooms(game, 200)
@@ -354,8 +447,12 @@ impl Hub {
                 let key = GameId::new(&row.game)
                     .ok()
                     .zip(RoomName::new(&row.name).ok());
+                let mine = is_creator(row.creator.as_deref(), viewer);
                 match key.and_then(|k| live.get(&k)) {
-                    Some(room) => room.summary(&lock(&room.inner)),
+                    Some(room) => RoomSummary {
+                        mine,
+                        ..room.summary(&lock(&room.inner))
+                    },
                     None => RoomSummary {
                         game: row.game,
                         room: row.name,
@@ -363,6 +460,7 @@ impl Hub {
                         max: None,
                         seq: row.last_seq,
                         last_active: row.last_active,
+                        mine,
                     },
                 }
             })

@@ -107,9 +107,21 @@ button.link {
   font-weight: 600;
 }
 
-.btn.small {
+.btn.small,
+button.small {
   padding: 5px 12px;
   font-size: 13px;
+}
+
+button.danger {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--bad) 55%, var(--line));
+  color: var(--bad);
+}
+
+button.danger:hover {
+  background: color-mix(in srgb, var(--bad) 14%, transparent);
+  filter: none;
 }
 
 .card {
