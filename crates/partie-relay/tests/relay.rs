@@ -496,3 +496,79 @@ async fn admins_delete_any_room() {
     assert_eq!(boss.json().await["code"], "not_creator");
     server.stop().await;
 }
+
+#[tokio::test]
+async fn admins_get_a_join_qr() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path()).await;
+    let session = server.token().await;
+    let admin_token = {
+        let body = json!({ "code": ADMIN }).to_string();
+        let (status, body) = server
+            .http_auth("POST", "/api/admin", Some(&body), Some(&session))
+            .await;
+        assert_eq!(status, 200);
+        serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let qr = |base: &str, admin: Option<&str>, bearer: Option<&str>| {
+        let path = format!("/api/join-qr?base={base}");
+        let admin_header = admin.map_or_else(String::new, |t| format!("X-Admin-Token: {t}\r\n"));
+        let server = &server;
+        let bearer = bearer.map(str::to_owned);
+        async move {
+            let mut stream = TcpStream::connect(server.addr).await.unwrap();
+            let auth =
+                bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}{admin_header}\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            let status: u16 = buf[9..12].parse().unwrap();
+            let head_end = buf.find("\r\n\r\n").unwrap();
+            (
+                status,
+                buf[..head_end].to_owned(),
+                buf[head_end + 4..].to_owned(),
+            )
+        }
+    };
+    let origin = "https://partie.example";
+
+    // Needs a session and the admin token; the entry code alone is not enough.
+    assert_eq!(qr(origin, None, None).await.0, 401);
+    assert_eq!(qr(origin, None, Some(&session)).await.0, 401);
+    assert_eq!(qr(origin, Some(&admin_token), None).await.0, 401);
+    assert_eq!(qr(origin, Some("bogus"), Some(&session)).await.0, 401);
+
+    // Only a plain origin is accepted, so the code cannot point anywhere else.
+    assert_eq!(
+        qr("javascript:alert(1)", Some(&admin_token), Some(&session))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        qr(
+            "https://partie.example/evil",
+            Some(&admin_token),
+            Some(&session)
+        )
+        .await
+        .0,
+        400
+    );
+
+    let (status, head, svg) = qr(origin, Some(&admin_token), Some(&session)).await;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: image/svg+xml")
+    );
+    assert!(svg.starts_with("<?xml") || svg.contains("<svg"));
+    server.stop().await;
+}

@@ -230,6 +230,24 @@ function lockAdmin(n: Partie): void {
   n.setAdmin(null);
 }
 
+/** Fill `box` with a QR code that signs a phone in with the current session (admins only). */
+async function showJoinQr(box: HTMLElement): Promise<void> {
+  box.replaceChildren(h("p", { class: "muted" }, "Making the code…"));
+  try {
+    const res = await fetch(`/api/join-qr?base=${encodeURIComponent(location.origin)}`, {
+      headers: { authorization: `Bearer ${token}`, "x-admin-token": adminToken ?? "" },
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const svg = await res.text();
+    box.replaceChildren(
+      h("img", { class: "join-qr-img", alt: "QR code to join the party", src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}` }),
+      h("p", { class: "muted" }, "Scanning this joins without the entry code. Changing the entry code makes it stop working."),
+    );
+  } catch {
+    box.replaceChildren(h("p", { class: "error" }, "Could not make the code. Try leaving and unlocking admin mode again."));
+  }
+}
+
 function dashboard(): void {
   const n = ensureNet();
   const rooms = new Map<string, RoomSummary>();
@@ -326,11 +344,22 @@ function dashboard(): void {
   const adminBadge = h("span", { class: "admin-badge", title: "Admin mode: you can delete any room" }, "admin");
   const adminSlot = h("div", { class: "admin" });
   let unlocking = false;
+  const joinBox = h("div", { class: "join-qr", hidden: true });
+  const toggleJoinQr = () => {
+    joinBox.hidden = !joinBox.hidden;
+    if (!joinBox.hidden) void showJoinQr(joinBox);
+  };
   const renderAdmin = () => {
     adminBadge.hidden = !n.admin;
     if (n.admin) {
       unlocking = false;
-      adminSlot.replaceChildren(h("span", {}, "Admin mode is on. "), h("button", { class: "link", onclick: () => lockAdmin(n) }, "Leave admin mode"));
+      adminSlot.replaceChildren(
+        h("span", {}, "Admin mode is on. "),
+        h("button", { class: "link", onclick: toggleJoinQr }, "join QR"),
+        " ",
+        h("button", { class: "link", onclick: () => lockAdmin(n) }, "Leave admin mode"),
+        joinBox,
+      );
     } else if (unlocking) {
       const input = h("input", { type: "password", placeholder: "Admin code", autocomplete: "off", required: true });
       const err = h("span", { class: "error" });
@@ -461,10 +490,23 @@ function route(): void {
   dashboard();
 }
 
-window.addEventListener("hashchange", route);
+/** A `#join=<token>` link (the admin's join QR) signs this browser in without the entry code. */
+async function takeJoinLink(): Promise<void> {
+  const m = location.hash.match(/^#join=([0-9a-f]{64})$/);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  const res = await fetch("/api/session", { headers: { authorization: `Bearer ${m[1]}` } }).catch(() => null);
+  if (res?.status === 204) {
+    token = m[1];
+    store.set("token", token);
+  } else {
+    toast("That join link is no longer valid.");
+  }
+}
 
 // Validate a stored token before showing anything that needs it.
-(async () => {
+async function start(): Promise<void> {
+  await takeJoinLink();
   if (token) {
     const res = await fetch("/api/session", { headers: { authorization: `Bearer ${token}` } }).catch(() => null);
     if (res && res.status === 401) {
@@ -473,4 +515,11 @@ window.addEventListener("hashchange", route);
     }
   }
   route();
-})();
+}
+
+// A join link opened while the page is already up has to be taken before routing.
+window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#join=")) void start();
+  else route();
+});
+void start();

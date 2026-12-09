@@ -14,6 +14,9 @@
 //! * `POST /api/admin` with `Authorization: Bearer <token>` and `{"code": "..."}`
 //!   (the admin code): returns `{"token": "..."}`, an admin token for the
 //!   `admin` WebSocket message. `404` when no admin code is configured.
+//! * `GET /api/join-qr?base=<origin>` with `Authorization: Bearer <token>` and
+//!   `X-Admin-Token: <admin token>`: an SVG QR code of
+//!   `<origin>/#join=<token>`, which signs a phone in without typing the code.
 //! * `GET /ws?token=<token>`: the relay WebSocket (see `partie-protocol`).
 //! * Anything else: static files of the client bundle, falling back to `index.html`.
 
@@ -111,6 +114,7 @@ impl Relay {
             .route("/api/login", post(login))
             .route("/api/session", get(session))
             .route("/api/admin", post(admin_login))
+            .route("/api/join-qr", get(join_qr))
             .route("/ws", get(ws))
             .fallback_service(files)
             .layer(middleware::from_fn(cache_headers))
@@ -223,6 +227,65 @@ async fn admin_login(
         return (StatusCode::FORBIDDEN, "wrong admin code").into_response();
     };
     axum::Json(serde_json::json!({ "token": token })).into_response()
+}
+
+#[derive(Deserialize)]
+struct JoinQrQuery {
+    /// The site's origin as the admin's browser sees it, e.g. `https://partie.example`.
+    base: String,
+}
+
+/// A QR code that signs a browser in with the current session token. Only
+/// admins get one. The token is the session's, not the entry code, so the code
+/// itself is never shown, and changing the code makes old codes stop working.
+async fn join_qr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<JoinQrQuery>,
+) -> Response {
+    let admin = headers
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !state.auth.check_token(bearer(&headers)) || !state.auth.check_admin_token(admin) {
+        return (StatusCode::UNAUTHORIZED, "admin mode is required").into_response();
+    }
+    let base = q.base.trim_end_matches('/');
+    let plain_origin = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .is_some_and(|host| {
+            !host.is_empty()
+                && !host.contains(|c: char| c == '/' || c == '#' || c == '?' || c.is_whitespace())
+        });
+    if !plain_origin || base.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "base must be the site's http(s) origin",
+        )
+            .into_response();
+    }
+    let link = format!("{base}/#join={}", state.auth.token());
+    let Ok(code) = qrcode::QrCode::new(link.as_bytes()) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not build the code",
+        )
+            .into_response();
+    };
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build();
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        svg,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

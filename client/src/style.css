@@ -586,6 +586,31 @@ body:not([data-view="game"])::before {
   display: none;
 }
 
+/* The join QR shown under the admin line: a small framed card with the code and a note. */
+.join-qr {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-width: 280px;
+  margin-top: 6px;
+  padding: 12px;
+  background: var(--linen);
+  border: 1px solid var(--line);
+  border-radius: 3px 2px 4px 2px;
+  font-size: 13px;
+}
+
+.join-qr[hidden] {
+  display: none;
+}
+
+.join-qr-img {
+  width: 200px;
+  height: 200px;
+  background: #fff;
+  border-radius: 2px;
+}
+
 /* Toasts sit on the page; in the shell they are a slip of paper. */
 .toast {
   position: fixed;
